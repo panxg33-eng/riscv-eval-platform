@@ -27,25 +27,27 @@
 | `*_wlast` | `1'b1` | 单拍即尾拍 |
 | `*_bid` / `*_rid` / `*_rlast` | 悬空忽略 | 无需接入核内部 |
 
-## 3. 免写 C++ 一键接入示例
+## 3. 免写 C++ / 零脚本一键接入示例（纯声明式 `rtl_files.f`）
+
+为收窄防作弊信任基（TCB），所有新参评核 PR **无需也不允许**编写自定义 `adapter/build_sim.sh`、`sim_main.cpp` 或 `flow/run_<core>.sh`，只需提交纯声明式文件清单并交由平台受控入口 [`../build_axi4_sim.sh`](../build_axi4_sim.sh) 与 [`../../../flow/run_axi4_core.sh`](../../../flow/run_axi4_core.sh) 构建运行：
 
 1. 根据核的总线拓扑复制 [`core_axi4_single_top.sv`](core_axi4_single_top.sv) 或 [`core_axi4_dual_top.sv`](core_axi4_dual_top.sv) 为 `cores/<core>/adapter/<core>_soc.sv`（参考范例 [`cores/picorv32/adapter/picorv32_soc.v`](../../picorv32/adapter/picorv32_soc.v)）；
-2. 在 `cores/<core>/adapter/build_sim.sh` 中**直接编译平台通用 C++ 驱动**（无需手写 `sim_main.cpp`）：
+2. 新建声明式清单 `cores/<core>/adapter/rtl_files.f`（仅允许 `rtl:`、`adapter:`、`incdir:rtl:`、`incdir:adapter:`、`define:`，支持 `.v`/`.vh`/`.sv`/`.svh` 硬件源码）：
+
+```text
+incdir:rtl:rtl/include
+define:ENABLE_MUL=1
+rtl:rtl/my_core_pkg.sv
+rtl:rtl/my_core_top.sv
+adapter:my_core_soc.sv
+```
+
+3. 在 `cores/<core>/core.yaml` 的 `sim` 段固定填写 `run_script: flow/run_axi4_core.sh`、`bus_topology: single`（或 `dual`）、`top_module: <core>_soc` 与 `rtl_filelist: cores/<core>/adapter/rtl_files.f`，然后通过平台统一受控脚本构建 Verilator 仿真器（自动链接 `sim_main_single.cpp` 或 `sim_main_dual.cpp`）：
 
 ```bash
-# 单口核示例（哈佛双口核将 sim_main_single.cpp 替换为 sim_main_dual.cpp）
-verilator \
-  --cc --exe --build --trace -j 4 \
-  --Mdir "$BUILD_DIR" \
-  --top-module my_core_soc \
-  -CFLAGS "-O3 -std=c++17 -I$REPO/cores/common \
-    -DAXI4_DUT_HEADER='\"Vmy_core_soc.h\"' \
-    -DAXI4_DUT_CLASS=Vmy_core_soc \
-    -DAXI4_DEFAULT_LOG='\"my_core_sim.log\"' \
-    -DAXI4_TRAP_TAG='\"MY_CORE_TRAP\"'" \
-  "$CORE_SRC_DIR"/rtl/*.v \
-  "$ADAPTER_DIR/my_core_soc.sv" \
-  "$REPO/cores/common/axi4_template/sim_main_single.cpp"
+bash cores/common/build_axi4_sim.sh --core my_core
+# 或在 Docker 沙箱镜像内构建（推荐，与 CI 环境 glibc/Verilator 完全一致）：
+python3 platform/sandbox.py build-sim --core my_core
 ```
 
 编出的可执行文件自动具备全套平台 CLI 能力（`--bin` / `--log` / `-c` / `--vcd` / `--pc-hist` / `--load-data` / `--dump-mem` / `--mem-latency` / `--mem-stall-seed` / `--mem-stall-max`）。
