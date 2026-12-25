@@ -20,6 +20,7 @@ import argparse
 import html
 import json
 import math
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -969,8 +970,47 @@ def build_report_payload(
         diagnostics: list[dict[str, Any]] = []
         enriched_rows: list[dict[str, Any]] = []
 
+        # 严格盲测脱敏：防御性将任意 visibility=hidden 真实题名映射为确定性匿名代号 hidden_perf_XX / hidden_func_XX
+        _hid_alias_re = re.compile(r"^hidden_(?:perf|func)_\d{2,}$")
+        _hid_perf_real: set[str] = set()
+        _hid_func_real: set[str] = set()
+        _hid_alias_map: dict[str, str] = {}
+        _used_p: set[str] = set()
+        _used_f: set[str] = set()
         for r in rows:
-            name = r["name"]
+            rn = str(r.get("name") or "")
+            rs = str(r.get("suite") or "custom")
+            r_is_h = str(r.get("visibility") or "public") == "hidden" or any(
+                (r.get(cn) or {}).get("visibility") == "hidden"
+                or str((r.get(cn) or {}).get("rel_dir", "")).startswith("<hidden>")
+                for cn in cores
+            )
+            if not r_is_h:
+                continue
+            if _hid_alias_re.match(rn):
+                _hid_alias_map[rn] = rn
+                (_used_p if rn.startswith("hidden_perf_") else _used_f).add(rn)
+            elif rs == "bench":
+                _hid_perf_real.add(rn)
+            else:
+                _hid_func_real.add(rn)
+        _ip = 1
+        for rn in sorted(_hid_perf_real):
+            while f"hidden_perf_{_ip:02d}" in _used_p:
+                _ip += 1
+            _hid_alias_map[rn] = f"hidden_perf_{_ip:02d}"
+            _used_p.add(_hid_alias_map[rn])
+            _ip += 1
+        _if = 1
+        for rn in sorted(_hid_func_real):
+            while f"hidden_func_{_if:02d}" in _used_f:
+                _if += 1
+            _hid_alias_map[rn] = f"hidden_func_{_if:02d}"
+            _used_f.add(_hid_alias_map[rn])
+            _if += 1
+
+        for r in rows:
+            raw_name = r["name"]
             suite = r["suite"]
             r_base = r.get(baseline) or {}
 
@@ -995,14 +1035,6 @@ def build_report_payload(
                 if rt is not None and suite in layer_ratios_by_core[cn]:
                     layer_ratios_by_core[cn][suite].append(float(rt))
 
-            pmeta = prog_meta_map.get(name, {})
-            row_copy = dict(r)
-            row_copy["cycle_ratios"] = raw_ratios
-            if len(cores) == 2 and "cycle_ratio_b_over_a" not in row_copy:
-                row_copy["cycle_ratio_b_over_a"] = raw_ratios.get(cores[1])
-            row_copy["requires"] = pmeta.get("requires", [])
-            row_copy["dimensions"] = pmeta.get("dimensions", [])
-            row_copy["layer"] = pmeta.get("layer", suite)
             row_vis = str(r.get("visibility") or "public")
             row_is_hidden = row_vis == "hidden" or any(
                 (r.get(cn) or {}).get("visibility") == "hidden"
@@ -1010,13 +1042,25 @@ def build_report_payload(
                 for cn in cores
             )
             row_vis = "hidden" if row_is_hidden else "public"
+            name = _hid_alias_map.get(raw_name, raw_name) if row_is_hidden else raw_name
+            pmeta = {} if row_is_hidden else prog_meta_map.get(name, {})
+            row_copy = dict(r)
+            row_copy["name"] = name
+            row_copy["cycle_ratios"] = raw_ratios
+            if len(cores) == 2 and "cycle_ratio_b_over_a" not in row_copy:
+                row_copy["cycle_ratio_b_over_a"] = raw_ratios.get(cores[1])
+            row_copy["requires"] = pmeta.get("requires", [])
+            row_copy["dimensions"] = pmeta.get("dimensions", [])
+            row_copy["layer"] = pmeta.get("layer", suite)
             row_copy["visibility"] = row_vis
             if row_is_hidden:
                 for cn in cores:
                     if isinstance(row_copy.get(cn), dict):
                         rc_clean = dict(row_copy[cn])
+                        rc_clean["name"] = name
                         rc_clean["visibility"] = "hidden"
                         rc_clean["rel_dir"] = f"<hidden>/{name}"
+                        rc_clean["score"] = None
                         cst = rc_clean.get("status", "")
                         if cst and cst not in ("PASS", "SKIP_INCOMPATIBLE", "SKIP_FUNC_GATE"):
                             rc_clean["reason"] = "hidden test failed (details redacted)"
@@ -1078,12 +1122,22 @@ def build_report_payload(
 
         coremark_scores = []
         for r in enriched_rows:
+            if r.get("visibility") == "hidden":
+                continue
             entry: dict[str, Any] = {"name": r["name"]}
             any_score = False
             for cn in cores:
                 sc = (r.get(cn) or {}).get("score")
-                entry[cn] = float(sc) if sc is not None else None
+                parsed_sc: float | None = None
                 if sc is not None:
+                    try:
+                        fv = float(sc)
+                        if math.isfinite(fv) and 0.0 <= fv <= 1_000_000.0:
+                            parsed_sc = fv
+                    except (TypeError, ValueError):
+                        parsed_sc = None
+                entry[cn] = parsed_sc
+                if parsed_sc is not None:
                     any_score = True
             if any_score:
                 if len(cores) == 2 and entry[cores[0]] and entry[cores[1]] and entry[cores[1]] > 0:
@@ -1171,17 +1225,55 @@ def build_report_payload(
     diagnostics = []
     enriched_rows = []
     coremark_scores = []
+
+    _s_alias_re = re.compile(r"^hidden_(?:perf|func)_\d{2,}$")
+    _s_perf_real: set[str] = set()
+    _s_func_real: set[str] = set()
+    _s_alias_map: dict[str, str] = {}
+    _s_used_p: set[str] = set()
+    _s_used_f: set[str] = set()
     for r in results:
-        name = r["name"]
-        pmeta = prog_meta_map.get(name, {})
+        rn = str(r.get("name") or "")
+        rs = str(r.get("suite") or "custom")
+        r_is_h = r.get("visibility") == "hidden" or str(r.get("rel_dir", "")).startswith("<hidden>")
+        if not r_is_h:
+            continue
+        if _s_alias_re.match(rn):
+            _s_alias_map[rn] = rn
+            (_s_used_p if rn.startswith("hidden_perf_") else _s_used_f).add(rn)
+        elif rs == "bench":
+            _s_perf_real.add(rn)
+        else:
+            _s_func_real.add(rn)
+    _sip = 1
+    for rn in sorted(_s_perf_real):
+        while f"hidden_perf_{_sip:02d}" in _s_used_p:
+            _sip += 1
+        _s_alias_map[rn] = f"hidden_perf_{_sip:02d}"
+        _s_used_p.add(_s_alias_map[rn])
+        _sip += 1
+    _sif = 1
+    for rn in sorted(_s_func_real):
+        while f"hidden_func_{_sif:02d}" in _s_used_f:
+            _sif += 1
+        _s_alias_map[rn] = f"hidden_func_{_sif:02d}"
+        _s_used_f.add(_s_alias_map[rn])
+        _sif += 1
+
+    for r in results:
+        raw_name = r["name"]
         item = dict(r)
         is_hidden = (
             item.get("visibility") == "hidden"
             or str(item.get("rel_dir", "")).startswith("<hidden>")
         )
+        name = _s_alias_map.get(raw_name, raw_name) if is_hidden else raw_name
+        pmeta = {} if is_hidden else prog_meta_map.get(name, {})
+        item["name"] = name
         item["visibility"] = "hidden" if is_hidden else "public"
         if is_hidden:
             item["rel_dir"] = f"<hidden>/{name}"
+            item["score"] = None
             if item.get("status") not in ("PASS", "SKIP_INCOMPATIBLE", "SKIP_FUNC_GATE", ""):
                 item["reason"] = "hidden test failed (details redacted)"
         item["requires"] = pmeta.get("requires", [])
@@ -1189,8 +1281,13 @@ def build_report_payload(
         item["layer"] = pmeta.get("layer", r.get("suite", ""))
         enriched_rows.append(item)
 
-        if r.get("score") is not None:
-            coremark_scores.append({"name": name, core_name: float(r["score"])})
+        if not is_hidden and r.get("score") is not None:
+            try:
+                fv = float(r["score"])
+                if math.isfinite(fv) and 0.0 <= fv <= 1_000_000.0:
+                    coremark_scores.append({"name": name, core_name: fv})
+            except (TypeError, ValueError):
+                pass
 
         st = r.get("status", "")
         if st and st != "PASS":

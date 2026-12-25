@@ -30,6 +30,7 @@ import datetime
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -48,6 +49,13 @@ from runner import (  # noqa: E402
     discover_all_cores,
     load_core_config,
     safe_rel,
+)
+from sandbox import (  # noqa: E402
+    DEFAULT_SANDBOX_IMAGE,
+    SandboxConfig,
+    run_test_in_docker_sandbox,
+    validate_core_env,
+    verify_sandbox_ready,
 )
 
 PROBE_DIR = PLATFORM_DIR / "probes" / "isa_probe"
@@ -89,30 +97,77 @@ def _run_probe_once(
     extra_cflag: str,
     max_cycles: int = 500000,
     timeout_s: float = 60.0,
+    sandbox_cfg: SandboxConfig | None = None,
 ) -> tuple[int, str, str]:
-    """调用 core.yaml 声明的 run_script 以纯 rv32i_zicsr 编译并运行一次探针。"""
+    """调用 core.yaml 声明的 run_script 以纯 rv32i_zicsr 编译并运行一次探针（支持 Docker 断网只读沙箱）。"""
+    safe_core_env = validate_core_env(core_cfg.env)
+    use_docker_sandbox = sandbox_cfg is not None and sandbox_cfg.mode == "docker"
+
     env = os.environ.copy()
-    for ek, ev in core_cfg.env.items():
-        env[ek] = os.path.expanduser(os.path.expandvars(ev))
+    for stale_key in (
+        "LOAD_DATA", "DUMP_MEM", "EXTRA_CFLAGS", "CM_ITERS", "EMBENCH_GSF",
+        "WAVE", "WAVE_FILE", "MEM_LATENCY", "MEM_STALL_SEED", "MEM_STALL_MAX",
+        "ARCH", "OPT", "OUT_ROOT",
+    ):
+        env.pop(stale_key, None)
+    for ek, ev in safe_core_env.items():
+        env[ek] = ev
     env["OUT_ROOT"] = str(out_root)
+    env["CORE_NAME"] = core_cfg.name
+    env["CORE_LOG_FILE"] = core_cfg.log_file
     env["ARCH"] = "rv32i_zicsr"
     env["OPT"] = "O1"
     env["IBEX_TRACE"] = "0"
     env["EXTRA_CFLAGS"] = extra_cflag
 
-    proc = subprocess.run(
-        ["bash", str(core_cfg.run_script), str(PROBE_DIR), str(max_cycles)],
-        cwd=REPO_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        check=False,
-    )
+    probe_out_dir = out_root / "isa_probe"
+    if probe_out_dir.exists():
+        shutil.rmtree(probe_out_dir, ignore_errors=True)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    if use_docker_sandbox:
+        assert sandbox_cfg is not None
+        sres = run_test_in_docker_sandbox(
+            cfg=sandbox_cfg,
+            repo_root=REPO_ROOT,
+            run_script=core_cfg.run_script,
+            test_dir=PROBE_DIR,
+            test_name="isa_probe",
+            scaled_cycles=max_cycles,
+            work_out_root=out_root,
+            core_name=core_cfg.name,
+            core_env=core_cfg.env,
+            exec_env=env,
+            timeout_s=timeout_s,
+        )
+        rc = sres.returncode
+        sim_out = (sres.stdout or "") + "\n" + (sres.stderr or "")
+        if sres.violation_reason:
+            sim_out = f"{sres.violation_reason}\n{sim_out}"
+        elif sres.timed_out:
+            sim_out = f"wall-clock timeout > {timeout_s:.1f}s (sandbox)\n{sim_out}"
+    else:
+        try:
+            proc = subprocess.run(
+                ["bash", str(core_cfg.run_script), str(PROBE_DIR), str(max_cycles)],
+                cwd=REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            rc = proc.returncode
+            sim_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        except subprocess.TimeoutExpired as exc:
+            rc = 124
+            out_s = exc.stdout if isinstance(exc.stdout, str) else ""
+            err_s = exc.stderr if isinstance(exc.stderr, str) else ""
+            sim_out = f"wall-clock timeout > {timeout_s:.1f}s\n{out_s}\n{err_s}"
+
     log_path = out_root / "isa_probe" / "run" / core_cfg.log_file
     uart_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
-    sim_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    return proc.returncode, uart_text, sim_out
+    return rc, uart_text, sim_out
 
 
 def _parse_probe_uart(uart_text: str) -> tuple[dict[str, bool], dict[str, str], dict[str, bool], str | None]:
@@ -135,10 +190,19 @@ def run_hardware_isa_probe(
     jobs: int = 4,
     strict: bool = False,
     out_json: Path | None = None,
+    sandbox_cfg: SandboxConfig | None = None,
 ) -> dict[str, Any]:
     """对单个处理器核执行硬件 ISA 探测并与 core.yaml 声明交叉比对。"""
+    if sandbox_cfg is not None:
+        sandbox_cfg.validate()
+    validate_core_env(core_cfg.env)
+
     t0 = time.monotonic()
-    probe_work_root = REPO_ROOT / "build" / core_cfg.name / "_isa_probe"
+    probe_work_root = (
+        (out_json.parent / "_isa_probe")
+        if out_json is not None
+        else (REPO_ROOT / "build" / core_cfg.name / "_isa_probe")
+    )
     probe_work_root.mkdir(parents=True, exist_ok=True)
 
     probe_mode = "TRAP_SAFE"
@@ -154,6 +218,7 @@ def run_hardware_isa_probe(
             core_cfg,
             probe_work_root / "all_trap",
             "-DPROBE_TARGET_ALL_TRAP=1",
+            sandbox_cfg=sandbox_cfg,
         )
         if rc == 0 and "RESULT: PASS" in uart_text:
             ext_results, ext_details, priv_results, misa_raw = _parse_probe_uart(uart_text)
@@ -165,7 +230,12 @@ def run_hardware_isa_probe(
 
         def _probe_single(label: str, macro: str, is_priv: bool = False) -> tuple[str, bool, str, bool]:
             sub_root = probe_work_root / f"iso_{label.lower()}"
-            rc, uart_text, sim_out = _run_probe_once(core_cfg, sub_root, f"-D{macro}=1")
+            rc, uart_text, sim_out = _run_probe_once(
+                core_cfg,
+                sub_root,
+                f"-D{macro}=1",
+                sandbox_cfg=sandbox_cfg,
+            )
             if rc == 0 and "RESULT: PASS" in uart_text:
                 er, ed, pr, _ = _parse_probe_uart(uart_text)
                 if is_priv:
@@ -265,6 +335,7 @@ def run_hardware_isa_probe(
         "display_name": core_cfg.display_name,
         "core_yaml": safe_rel(core_cfg.yaml_path),
         "probe_mode": probe_mode,
+        "sandbox": sandbox_cfg.to_dict() if sandbox_cfg is not None else {"mode": "none"},
         "wall_s": wall_s,
         "status": status,
         "strict": strict,
@@ -338,7 +409,7 @@ def print_probe_report(rep: dict[str, Any]) -> None:
     print(f"  {icon} 综合判定: {st}")
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="RISC-V 硬件 ISA 自动探针与 core.yaml 一致性校验器")
     ap.add_argument(
         "--core",
@@ -350,7 +421,49 @@ def main() -> int:
     ap.add_argument("--strict", action="store_true", help="严格模式：硬件存在未声明扩展也判 FAIL_MISMATCH")
     ap.add_argument("-j", "--jobs", type=int, default=4, help="隔离微探针并行数（默认 4）")
     ap.add_argument("-o", "--output", type=Path, default=None, help="单核模式自定义 JSON 输出路径")
-    args = ap.parse_args()
+    ap.add_argument(
+        "--sandbox",
+        choices=("none", "docker"),
+        default="none",
+        help="执行隔离模式：none（本机直接运行）或 docker（断网只读限额 Docker 沙箱）",
+    )
+    ap.add_argument(
+        "--sandbox-image",
+        default=DEFAULT_SANDBOX_IMAGE,
+        help=f"Docker 沙箱镜像名（默认 {DEFAULT_SANDBOX_IMAGE}）",
+    )
+    ap.add_argument("--sandbox-cpus", type=float, default=2.0, help="Docker 沙箱单容器 CPU 配额（默认 2.0）")
+    ap.add_argument("--sandbox-memory", default="1g", help="Docker 沙箱单容器内存配额（默认 1g）")
+    ap.add_argument("--sandbox-pids", type=int, default=128, help="Docker 沙箱单容器 PID 上限（默认 128）")
+    ap.add_argument("--sandbox-fsize", default="128m", help="Docker 沙箱单文件体积上限（默认 128m）")
+    ap.add_argument("--sandbox-disk-mb", type=int, default=256, help="Docker 沙箱 /scratch 容量上限 MB（默认 256）")
+    ap.add_argument("--sandbox-tmpfs-mb", type=int, default=64, help="Docker 沙箱 /tmp 容量上限 MB（默认 64）")
+    args = ap.parse_args(argv)
+
+    sandbox_cfg = SandboxConfig(
+        mode=args.sandbox,
+        image=args.sandbox_image,
+        cpus=args.sandbox_cpus,
+        memory=args.sandbox_memory,
+        pids_limit=args.sandbox_pids,
+        fsize=args.sandbox_fsize,
+        tmpfs_mb=args.sandbox_tmpfs_mb,
+        disk_mb=args.sandbox_disk_mb,
+    )
+    try:
+        sandbox_cfg.validate()
+    except ValueError as exc:
+        print(f"[ERROR] Docker 沙箱参数非法: {exc}", file=sys.stderr)
+        return 1
+    if sandbox_cfg.mode == "docker":
+        sb_ok, sb_info = verify_sandbox_ready(sandbox_cfg)
+        if not sb_ok:
+            print(f"[ERROR] Docker 沙箱不可用: {sb_info}", file=sys.stderr)
+            return 1
+        print(
+            f"[INFO] 硬件 ISA 探针 Docker 沙箱隔离已启用 ({sb_info}): --network=none --read-only "
+            f"cpus={sandbox_cfg.cpus} mem={sandbox_cfg.normalized_memory}"
+        )
 
     if args.core.strip().lower() == "all":
         core_names = discover_all_cores(include_ablation=True)
@@ -370,13 +483,18 @@ def main() -> int:
             return 1
 
         out_path = args.output if (args.output and len(core_names) == 1) else None
-        rep = run_hardware_isa_probe(
-            cfg,
-            force_isolated=args.isolated,
-            jobs=args.jobs,
-            strict=args.strict,
-            out_json=out_path,
-        )
+        try:
+            rep = run_hardware_isa_probe(
+                cfg,
+                force_isolated=args.isolated,
+                jobs=args.jobs,
+                strict=args.strict,
+                out_json=out_path,
+                sandbox_cfg=sandbox_cfg,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[ERROR] 硬件 ISA 自动探针执行失败 ({cfg.name}): {exc}", file=sys.stderr)
+            return 1
         print_probe_report(rep)
         if rep["status"] == "FAIL_MISMATCH":
             any_fail = True

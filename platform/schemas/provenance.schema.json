@@ -109,7 +109,11 @@
       "properties": {
         "backend": { "type": "string", "minLength": 1 },
         "binary_name": { "type": ["string", "null"] },
-        "binary_path": { "type": ["string", "null"] },
+        "binary_path": {
+          "type": ["string", "null"],
+          "pattern": "^(?!/|[A-Za-z]:[/\\\\]|\\\\\\\\)(?:<external>/[^/\\\\]+|[^<>:\"|?*\\\\\\r\\n]+)$",
+          "description": "脱敏仿真器路径：仓库内为相对 POSIX 路径，仓库外仅保留 <external>/<binary_name>（严禁写入宿主机绝对路径）"
+        },
         "binary_sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
         "binary_size_bytes": { "type": ["integer", "null"], "minimum": 0 },
         "toolchain": {

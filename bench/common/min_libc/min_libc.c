@@ -1,6 +1,6 @@
 /* bench/common/min_libc/min_libc.c -- 极简裸机 C 基础库（无 OS / 无 newlib 依赖）
  *
- * 供 Embench-IoT（W3-3）与 CoreMark（W3-4）等裸机 C 基准共用。
+ * 供 Embench-IoT 与 CoreMark 等裸机 C 基准共用。
  * 编译时配合 -ffreestanding -fno-tree-loop-distribute-patterns，防止编译器将循环反向优化为对自身的递归调用。
  */
 

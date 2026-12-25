@@ -562,13 +562,50 @@ def _sanitize_test_metric(
         "instret": _to_int_or_none(raw.get("instret"), min_val=0),
         "cpi": _to_float_or_none(raw.get("cpi"), min_val=0.0, digits=3),
         "text_bytes": _to_int_or_none(raw.get("text_bytes"), min_val=0),
-        "score": _to_float_or_none(raw.get("score"), digits=4),
+        "score": None if is_hidden else _to_float_or_none(raw.get("score"), min_val=0.0, max_val=1_000_000.0, digits=4),
         "bus_wait_cycles": _to_int_or_none(raw.get("bus_wait_cycles"), min_val=0),
     }
     raw_tier = str(raw.get("benchmark_tier") or "").strip()
     if raw_tier in ("shortened_sim", "formal_hardware"):
         metric["benchmark_tier"] = raw_tier
     return metric
+
+
+_HIDDEN_ALIAS_RE = re.compile(r"^hidden_(?:perf|func)_\d{2,}$")
+
+
+def _build_hidden_alias_map(items: list[tuple[str, str, str]]) -> dict[str, str]:
+    """防御性对隐藏测试真实题名做确定性、幂等盲测匿名化（hidden_perf_XX / hidden_func_XX）。"""
+    perf_real: set[str] = set()
+    func_real: set[str] = set()
+    alias_map: dict[str, str] = {}
+    used_p: set[str] = set()
+    used_f: set[str] = set()
+    for name, suite, vis in items:
+        if vis != "hidden":
+            continue
+        if _HIDDEN_ALIAS_RE.match(name):
+            alias_map[name] = name
+            (used_p if name.startswith("hidden_perf_") else used_f).add(name)
+        elif suite in PERF_SUITES:
+            perf_real.add(name)
+        else:
+            func_real.add(name)
+    ip = 1
+    for rn in sorted(perf_real):
+        while f"hidden_perf_{ip:02d}" in used_p:
+            ip += 1
+        alias_map[rn] = f"hidden_perf_{ip:02d}"
+        used_p.add(alias_map[rn])
+        ip += 1
+    if_idx = 1
+    for rn in sorted(func_real):
+        while f"hidden_func_{if_idx:02d}" in used_f:
+            if_idx += 1
+        alias_map[rn] = f"hidden_func_{if_idx:02d}"
+        used_f.add(alias_map[rn])
+        if_idx += 1
+    return alias_map
 
 
 def _infer_snapshot_benchmark_tier(
@@ -655,18 +692,39 @@ def _normalize_compare_snapshot(
     fc = data.get("fairness_contract") or {}
     sp = data.get("suite_profile") or {}
 
-    # 提取脱敏后的逐程序测试指标
+    # 提取脱敏后的逐程序测试指标（防御性对隐藏题名做严格盲测匿名化）
     tests_by_core: dict[str, dict[str, dict[str, Any]]] = {cn: {} for cn in core_names}
     row_names: set[str] = set()
     any_hidden_row = bool(data.get("has_hidden", False))
 
+    alias_inputs: list[tuple[str, str, str]] = []
     for row in rows:
         if not isinstance(row, dict) or not row.get("name"):
             continue
-        tname = str(row["name"])
-        row_names.add(tname)
+        rn = str(row["name"])
+        rs = str(row.get("suite") or "custom")
+        r_is_h = str(row.get("visibility") or "").lower() == "hidden" or any(
+            isinstance(row.get(cn), dict)
+            and (
+                str(row[cn].get("visibility") or "").lower() == "hidden"
+                or str(row[cn].get("rel_dir") or "").startswith("<hidden>")
+            )
+            for cn in core_names
+        )
+        alias_inputs.append((rn, rs, "hidden" if r_is_h else "public"))
+    hidden_alias_map = _build_hidden_alias_map(alias_inputs)
+
+    for row in rows:
+        if not isinstance(row, dict) or not row.get("name"):
+            continue
+        raw_tname = str(row["name"])
         r_suite = str(row.get("suite") or "custom")
-        row_vis = "hidden" if str(row.get("visibility") or "").lower() == "hidden" else None
+        row_vis = "hidden" if (
+            str(row.get("visibility") or "").lower() == "hidden"
+            or raw_tname in hidden_alias_map
+        ) else None
+        tname = hidden_alias_map.get(raw_tname, raw_tname) if row_vis == "hidden" else raw_tname
+        row_names.add(tname)
         if row_vis == "hidden":
             any_hidden_row = True
         for cn in core_names:
@@ -977,12 +1035,26 @@ def _normalize_single_snapshot(
     pass_cpis: list[float] = []
     any_hidden = bool((data.get("visibility_summary") or {}).get("has_hidden", False))
 
+    alias_inputs_s: list[tuple[str, str, str]] = []
     for raw in results:
         if not isinstance(raw, dict) or not raw.get("name"):
             continue
-        tname = str(raw["name"])
-        row_names.add(tname)
+        rn = str(raw["name"])
+        rs = str(raw.get("suite") or "custom")
+        r_is_h = (
+            str(raw.get("visibility") or "").strip().lower() == "hidden"
+            or str(raw.get("rel_dir") or "").startswith("<hidden>")
+        )
+        alias_inputs_s.append((rn, rs, "hidden" if r_is_h else "public"))
+    hidden_alias_s = _build_hidden_alias_map(alias_inputs_s)
+
+    for raw in results:
+        if not isinstance(raw, dict) or not raw.get("name"):
+            continue
+        raw_tname = str(raw["name"])
         metric = _sanitize_test_metric(raw)
+        tname = hidden_alias_s.get(raw_tname, raw_tname) if metric["visibility"] == "hidden" else raw_tname
+        row_names.add(tname)
         tmap[tname] = metric
         if metric["visibility"] == "hidden":
             any_hidden = True

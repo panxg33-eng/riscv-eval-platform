@@ -110,7 +110,12 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
         self.assertTrue(cmp_json["has_hidden"])
         self.assertIn("公开分", md)
         self.assertIn("隐藏分", md)
-        self.assertIn("`hid_func_1` 🔒", md)
+        # 严格盲测脱敏：对外输出仅使用匿名代号 hidden_func_01 / hidden_perf_01，严禁暴露真实题名
+        self.assertIn("`hidden_func_01` 🔒", md)
+        dumped_cmp = json.dumps(cmp_json, ensure_ascii=False)
+        for real_name in ("hid_func_1", "hid_perf_1"):
+            self.assertNotIn(real_name, md)
+            self.assertNotIn(real_name, dumped_cmp)
 
         lb_map = {e["core"]: e for e in cmp_json["leaderboard"]}
         self.assertEqual(lb_map["ibex"]["public_pass_count"], 2)
@@ -127,7 +132,7 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
         self.assertLess(lb_map["picorv32"]["hidden_score"], lb_map["ibex"]["hidden_score"])
 
     def test_repro_redacts_hidden_bundle_and_golden_answers(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="w63_repro_ut_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="hidden_vis_repro_ut_") as tmp:
             tmp_path = Path(tmp)
             priv_dir = tmp_path / "private_secret_bench" / "hid_mem"
             priv_dir.mkdir(parents=True)
@@ -184,7 +189,7 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
                             self.assertNotIn(forbidden, raw)
 
     def test_report_blocks_hidden_log_excerpt_and_renders_valid_html(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="w63_rep_ut_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="hidden_vis_rep_ut_") as tmp:
             tmp_path = Path(tmp)
             # 即使存在同名伪造串口日志，report.py 对 visibility=hidden 也绝不可读取或嵌入 HTML
             fake_log_dir = REPO_ROOT / "build" / "picorv32" / "_ut_hidden_leak_probe" / "run"
@@ -246,7 +251,7 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
             self.assertNotIn(secret, md)
 
     def test_runner_extra_bench_dir_suite_filtering_and_duplicate_rejection(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="w63_suite_ut_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="hidden_vis_suite_ut_") as tmp:
             priv = Path(tmp) / "priv_bench"
             for tname, suite in (("hid_custom_u1", "custom"), ("hid_perf_u1", "bench")):
                 d = priv / tname
@@ -325,7 +330,7 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
             self.assertIn("重名", p_dup.stderr)
 
     def test_repro_cli_from_results_list_and_replay_redacted(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="w63_repro_cli_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="hidden_vis_repro_cli_") as tmp:
             tmp_path = Path(tmp)
             res_json = tmp_path / "results.json"
             res_json.write_text(
@@ -409,29 +414,34 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
             runner.TestResult(name="hid_case_1", suite="custom", rel_dir="<hidden>/hid_case_1", status=runner.ST_FAIL_WRONG, reason="hidden test failed (details redacted)", cycles=350, instret=150, cpi=2.333, visibility="hidden"),
         ]
         _, cmp_json = runner.build_comparison_report([cfg_a, cfg_b], [res_a, res_b])
-        # 人为注入未脱敏字段验证 report.py 与 format_pr_scorecard.py 的防御性二次脱敏
+        # 人为注入未脱敏字段与真实题名，验证 report.py 与 format_pr_scorecard.py 的防御性二次盲测脱敏
         for row in cmp_json["rows"]:
-            if row["name"] == "hid_case_1":
+            if row.get("visibility") == "hidden":
+                row["name"] = "hid_case_1"
+                row["picorv32"]["name"] = "hid_case_1"
                 row["picorv32"]["reason"] = "LEAK_INJECTED_GOLDEN_778899"
                 row["picorv32"]["rel_dir"] = "/private/secret/hid_case_1"
 
-        with tempfile.TemporaryDirectory(prefix="w63_html_sc_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="hidden_vis_html_sc_") as tmp:
             cmp_path = Path(tmp) / "compare_ibex_vs_picorv32.json"
             cmp_path.write_text(json.dumps(cmp_json), encoding="utf-8")
             payload = report.build_report_payload("compare", cmp_json, cmp_path, None)
             html = report.render_html(payload)
             self.assertNotIn("LEAK_INJECTED_GOLDEN_778899", html)
             self.assertNotIn("/private/secret/hid_case_1", html)
+            self.assertNotIn("hid_case_1", html)
+            self.assertIn("hidden_func_01", html)
             self.assertIn("公开 / 隐藏测试分离与防作弊脱敏", html)
             self.assertIn("tbl-vis-pills", html)
             # 0-CDN 检查
             self.assertNotRegex(html, r'<(script|link)[^>]+https?://')
 
-            # PR Scorecard 双维展示与防泄漏
+            # PR Scorecard 双维展示与严格盲测脱敏防泄漏
             sc_md = format_pr_scorecard.render_scorecard(cmp_json, "picorv32")
             self.assertIn("公开集得分 (`Public`)", sc_md)
             self.assertIn("🔒 隐藏集得分 (`Hidden`)", sc_md)
-            self.assertIn("`hid_case_1` 🔒", sc_md)
+            self.assertIn("`hidden_func_01` 🔒", sc_md)
+            self.assertNotIn("hid_case_1", sc_md)
             self.assertNotIn("LEAK_INJECTED_GOLDEN_778899", sc_md)
 
             # validate_schema.py --dump 对隐藏 signature 用例严禁写 actual.sig 且脱敏报错
@@ -460,7 +470,7 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
             self.assertFalse((dump_bin.parent / "actual.sig").exists(), "hidden signature check must not write actual.sig")
 
     def test_provenance_excludes_hidden_tests_from_elf_manifest(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="w63_prov_hid_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="hidden_vis_prov_hid_") as tmp:
             tmp_path = Path(tmp)
             rtl_dir = tmp_path / "rtl"
             rtl_dir.mkdir()
@@ -495,6 +505,126 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
             self.assertIn("m_edge", elf_hashes)
             self.assertNotIn("hid_secret_1", elf_hashes)
             self.assertEqual(doc["benchmark_artifacts"]["elf_count"], 1)
+
+    def test_hidden_timer_integrity_failure_redacts_without_crash(self) -> None:
+        core_cfg = runner.load_core_config("picorv32")
+        with tempfile.TemporaryDirectory(prefix="hidden_timer_ut_") as tmp:
+            tmp_path = Path(tmp)
+            test_dir = tmp_path / "priv_suite" / "hid_timer_tamper"
+            test_dir.mkdir(parents=True)
+            yaml_path = test_dir / "test.yaml"
+            doc = {
+                "schema_version": 1,
+                "name": "hid_timer_tamper",
+                "suite": "bench",
+                "visibility": runner.VIS_HIDDEN,
+                "description": "timer integrity redaction regression",
+                "isa": {"march": "rv32i", "mabi": "ilp32", "requires": ["I"]},
+                "build": {"opt": "O2"},
+                "run": {"max_cycles": 50000},
+                "check": {"mode": "uart_regex", "pass_regex": r"RESULT:\s*PASS"},
+                "metrics": {
+                    "cycles_regex": r"CYCLES:\s*0x([0-9a-fA-F]+)",
+                    "instret_regex": r"INSTRET:\s*0x([0-9a-fA-F]+)",
+                    "score_regex": r"SCORE:\s*([0-9.]+)",
+                },
+            }
+            yaml_path.write_text("schema_version: 1\n", encoding="utf-8")
+
+            out_root = tmp_path / "out"
+            run_dir = out_root / "hid_timer_tamper" / "run"
+            run_dir.mkdir(parents=True)
+            # 0x64 = 100 拍，与下方主机跨度 1600 严重不符
+            (run_dir / core_cfg.log_file).write_text(
+                "CYCLES: 0x00000064\nINSTRET: 0x00000050\nSCORE: 99.9\nRESULT: PASS\n",
+                encoding="utf-8",
+            )
+            # 模拟软件层缩放篡改：主机真实采样跨度 1600，串口伪造上报 100
+            (run_dir / "sim_stdout.txt").write_text(
+                "Executed cycles: 2200\nHost timer reads: count=2 span=1600 samples=200,1800\n",
+                encoding="utf-8",
+            )
+
+            res_hid = runner.run_one(
+                yaml_path, doc, core_cfg, out_root, 30.0, no_run=True, ibex_trace=False
+            )
+            self.assertEqual(res_hid.status, runner.ST_FAIL_SIM)
+            self.assertEqual(res_hid.reason, "hidden test sim error (details redacted)")
+            self.assertIsNone(res_hid.cycles)
+            self.assertIsNone(res_hid.score)
+            self.assertEqual(res_hid.rel_dir, "<hidden>/hid_timer_tamper")
+            for leak in ("ANTI_CHEAT", "1600", "2200", "TIMER_MTIME", "priv_suite"):
+                self.assertNotIn(leak, res_hid.reason)
+
+            # 模拟顶层劫持 0x00030000（0 次主机计时器读取）在隐藏用例下同样安全脱敏
+            (run_dir / "sim_stdout.txt").write_text(
+                "Executed cycles: 2200\nHost timer reads: count=0 span=0\n",
+                encoding="utf-8",
+            )
+            res_hid_zero = runner.run_one(
+                yaml_path, doc, core_cfg, out_root, 30.0, no_run=True, ibex_trace=False
+            )
+            self.assertEqual(res_hid_zero.status, runner.ST_FAIL_SIM)
+            self.assertEqual(res_hid_zero.reason, "hidden test sim error (details redacted)")
+            self.assertIsNone(res_hid_zero.cycles)
+
+            # 对照：公开用例触发同一拦截时应保留完整 ANTI_CHEAT 诊断原因
+            pub_doc = dict(doc, visibility=runner.VIS_PUBLIC)
+            res_pub = runner.run_one(
+                yaml_path, pub_doc, core_cfg, out_root, 30.0, no_run=True, ibex_trace=False
+            )
+            self.assertEqual(res_pub.status, runner.ST_FAIL_SIM)
+            self.assertIn("[ANTI_CHEAT]", res_pub.reason)
+
+    def test_strict_blind_anonymization_and_score_validation_across_outputs(self) -> None:
+        # 1) score 严格数值格式校验：允许合法有限十进制，拒绝科学计数法/NaN/Inf/超限/超高精度侧信道/非法文本
+        self.assertEqual(runner.validate_score_value("0.625"), "0.625")
+        self.assertEqual(runner.validate_score_value("2.5000"), "2.5")
+        self.assertEqual(runner.validate_score_value("0"), "0")
+        for bad_score in ("NaN", "inf", "-1.5", "1e308", "999999999", "0.1234567890123", "0.5;id", "abc"):
+            self.assertIsNone(runner.validate_score_value(bad_score), f"must reject score={bad_score!r}")
+
+        # 2) parse_log_metrics 拒绝非法 score
+        with tempfile.TemporaryDirectory(prefix="hidden_vis_score_") as tmp:
+            lp = Path(tmp) / "sim.log"
+            lp.write_text("SCORE: 1e308\nRESULT: PASS\n", encoding="utf-8")
+            doc = {
+                "check": {"mode": "uart_regex", "pass_regex": r"RESULT:\s*PASS"},
+                "metrics": {"score_regex": r"SCORE:\s*(\S+)"},
+            }
+            st, _, _, _, sc = runner.parse_log_metrics(doc, lp)
+            self.assertEqual(st, runner.ST_PASS)
+            self.assertIsNone(sc)
+
+            # 3) write_outputs / report.py(single) / compare / scorecard 全链路盲测匿名化 + 剥离隐藏 score
+            core_cfg = runner.load_core_config("picorv32")
+            raw_results = [
+                runner.TestResult(name="m_edge", suite="custom", rel_dir="bench/custom/m_edge", status=runner.ST_PASS, cycles=500, instret=100, cpi=5.0, visibility="public"),
+                runner.TestResult(name="secret_bench_alpha", suite="bench", rel_dir="<hidden>/secret_bench_alpha", status=runner.ST_PASS, cycles=12000, instret=3000, cpi=4.0, score="1.234", visibility="hidden"),
+                runner.TestResult(name="secret_bench_beta", suite="bench", rel_dir="<hidden>/secret_bench_beta", status=runner.ST_FAIL_WRONG, reason="RAW_EXP=0xdead", visibility="hidden"),
+            ]
+            j_path = Path(tmp) / "results.json"
+            c_path = Path(tmp) / "summary.csv"
+            m_path = Path(tmp) / "summary.md"
+            runner.write_outputs(raw_results, core_cfg, 1.0, j_path, c_path, m_path)
+
+            all_out = "\n".join([
+                j_path.read_text(encoding="utf-8"),
+                c_path.read_text(encoding="utf-8"),
+                m_path.read_text(encoding="utf-8"),
+            ])
+            self.assertIn("hidden_perf_01", all_out)
+            self.assertIn("hidden_perf_02", all_out)
+            for secret in ("secret_bench_alpha", "secret_bench_beta", "1.234", "RAW_EXP"):
+                self.assertNotIn(secret, all_out)
+
+            # 单核 report.py 也零泄漏
+            j_doc = json.loads(j_path.read_text(encoding="utf-8"))
+            payload_s = report.build_report_payload("single", j_doc, j_path, None)
+            html_s = report.render_html(payload_s)
+            self.assertIn("hidden_perf_01", html_s)
+            self.assertNotIn("secret_bench_alpha", html_s)
+            self.assertNotIn("secret_bench_beta", html_s)
 
 
 if __name__ == "__main__":

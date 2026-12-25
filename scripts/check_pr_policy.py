@@ -34,6 +34,7 @@ FORBIDDEN_ENV_NAMES = {
     "ENV",
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
+    "LD_AUDIT",
     "PATH",
     "PYTHONPATH",
     "PYTHONSTARTUP",
@@ -43,7 +44,67 @@ FORBIDDEN_ENV_NAMES = {
     "HOME",
     "GITHUB_ENV",
     "GITHUB_PATH",
+    "SHELLOPTS",
+    "PS4",
+    "TMPDIR",
 }
+
+FORBIDDEN_SIM_ENV_BUILD_KEYS = {
+    "CC",
+    "CXX",
+    "CFLAGS",
+    "CXXFLAGS",
+    "LDFLAGS",
+    "OPT",
+    "ARCH",
+    "EXTRA_CFLAGS",
+    "CM_ITERS",
+    "EMBENCH_GSF",
+    "MEM_LATENCY",
+    "MEM_STALL_SEED",
+    "MEM_STALL_MAX",
+}
+
+FORBIDDEN_SIM_ENV_PATH_KEYS = {
+    "IBEX_DIR",
+    "OUT_ROOT",
+    "LOAD_DATA",
+    "DUMP_MEM",
+    "WAVE",
+    "WAVE_FILE",
+    "PC_HIST",
+    "CORE_NAME",
+    "CORE_LOG_FILE",
+}
+
+FORBIDDEN_SIM_ENV_SUFFIXES = ("_SIM", "_DIR", "_BUILD_DIR", "_ROOT", "_PATH")
+SAFE_SIM_ENV_KEY_RE = re.compile(r"^CORE_CFG_[A-Z0-9_]{1,48}$")
+SAFE_SIM_ENV_VAL_RE = re.compile(r"^(?:[A-Za-z0-9_]+(?:[.=][A-Za-z0-9_]+)*)?$")
+
+STANDARD_MEMORY_MAP = {
+    "ram_base": 0x00100000,
+    "ram_size": 0x00100000,
+    "entry": 0x00100080,
+    "uart_out": 0x00020000,
+    "halt_addr": 0x00020008,
+    "timer_base": 0x00030000,
+}
+
+# 参赛核 PR 禁止在 adapter/ 下提交任何宿主机可执行代码（强制由平台 build_axi4_sim.sh 与 run_axi4_core.sh 接管）
+FORBIDDEN_PR_ADAPTER_EXTS = {
+    ".sh", ".bash", ".zsh", ".cpp", ".cc", ".cxx", ".c", ".hpp", ".h", ".py", ".pl", ".rb", ".mk",
+}
+FORBIDDEN_PR_ADAPTER_NAMES = {"Makefile", "GNUmakefile", "CMakeLists.txt"}
+ALLOWED_RTL_FILELIST_EXTS = {".v", ".vh", ".sv", ".svh"}
+RTL_FILELIST_REL_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
+RTL_FILELIST_DEFINE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:=[A-Za-z0-9_]+)?$")
+FORGED_HOST_OBFUSCATED_RE = re.compile(
+    r"(Host[\s\"']+timer[\s\"']+reads|Executed[\s\"']+cycles)",
+    re.I,
+)
+SIM_MAIN_FORBIDDEN_IO_RE = re.compile(
+    r"\b(printf|fprintf|sprintf|snprintf|puts|fputs|putchar|cout|cerr|ofstream|fopen|system|popen|exec[lv]|fork)\b"
+)
 
 PROTECTED_PREFIXES = (
     ".github/",
@@ -79,6 +140,84 @@ def _git_changed_files(repo_root: Path, base_ref: str) -> list[str]:
         if res.returncode == 0:
             return [ln.strip().replace("\\", "/") for ln in res.stdout.splitlines() if ln.strip()]
     return []
+
+
+def _validate_rtl_filelist(flist_path: Path, repo_root: Path, core_name: str) -> list[str]:
+    """严格校验纯声明式 adapter/rtl_files.f，防止 Verilator 参数/路径注入。"""
+    errs: list[str] = []
+    rel_disp = flist_path.relative_to(repo_root).as_posix()
+    has_adapter_rtl = False
+    for lineno, raw in enumerate(flist_path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith(("rtl:", "adapter:")):
+            prefix, val = line.split(":", 1)
+            val = val.strip()
+            if (
+                not val
+                or val.startswith(("/", "\\", "-"))
+                or ".." in Path(val).parts
+                or not RTL_FILELIST_REL_RE.match(val)
+            ):
+                errs.append(f"{rel_disp}:{lineno}: 非法路径声明 '{line}'")
+            elif Path(val).suffix.lower() not in ALLOWED_RTL_FILELIST_EXTS:
+                errs.append(
+                    f"{rel_disp}:{lineno}: 仅允许声明硬件源码 ({sorted(ALLOWED_RTL_FILELIST_EXTS)})，拒绝 '{val}'"
+                )
+            elif prefix == "adapter":
+                has_adapter_rtl = True
+                target = (repo_root / "cores" / core_name / "adapter" / val).resolve()
+                adapter_root = (repo_root / "cores" / core_name / "adapter").resolve()
+                if adapter_root not in target.parents or not target.is_file():
+                    errs.append(f"{rel_disp}:{lineno}: 声明的适配器源码不存在或越界 '{val}'")
+        elif line.startswith(("incdir:rtl:", "incdir:adapter:")):
+            val = line.split(":", 2)[2].strip()
+            if (
+                not val
+                or val.startswith(("/", "\\", "-"))
+                or ".." in Path(val).parts
+                or not RTL_FILELIST_REL_RE.match(val)
+            ):
+                errs.append(f"{rel_disp}:{lineno}: 非法 incdir 路径 '{line}'")
+        elif line.startswith("define:"):
+            val = line[7:].strip()
+            if not RTL_FILELIST_DEFINE_RE.match(val):
+                errs.append(f"{rel_disp}:{lineno}: 非法 define 宏声明 '{line}'")
+        else:
+            errs.append(
+                f"{rel_disp}:{lineno}: 非法清单条目 '{line}'（仅允许 rtl:/adapter:/incdir:rtl:/incdir:adapter:/define:）"
+            )
+    if not has_adapter_rtl:
+        errs.append(f"{rel_disp}: 必须至少声明 1 份 adapter:<top>.sv/.v 顶层包装文件")
+    return errs
+
+
+def _validate_sim_main_cpp(fp: Path, repo_root: Path) -> list[str]:
+    """核验传统 sim_main.cpp 是否严格复用平台模板（零自定义打印/文件IO/子进程调用）。"""
+    errs: list[str] = []
+    rel = fp.relative_to(repo_root).as_posix()
+    raw = fp.read_text(encoding="utf-8", errors="replace")
+
+    tpl_dir = repo_root / "cores" / "common" / "axi4_template"
+    for tpl_name in ("sim_main_single.cpp", "sim_main_dual.cpp"):
+        tpl = tpl_dir / tpl_name
+        if tpl.is_file() and raw.replace("\r\n", "\n") == tpl.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n"):
+            return []
+
+    # 兼容内置基线核薄包装：去除注释后须 <= 25 行，必须包含 axi4_soc_base.hpp 并调用 run_axi4_*_port_sim，且零自定义 I/O
+    no_block = re.sub(r"/\*.*?\*/", "", raw, flags=re.S)
+    code_lines = [ln.strip() for ln in no_block.splitlines() if ln.strip() and not ln.strip().startswith("//")]
+    code_joined = "\n".join(code_lines)
+    if '#include "axi4_soc_base.hpp"' not in code_joined:
+        errs.append(f"{rel}: sim_main.cpp 必须直接 #include \"axi4_soc_base.hpp\"（禁止仅写入注释绕过）")
+    if not re.search(r"riscv_eval::run_axi4_(single|dual)_port_sim\s*<", code_joined):
+        errs.append(f"{rel}: sim_main.cpp 必须直接委托 riscv_eval::run_axi4_{{single,dual}}_port_sim")
+    if SIM_MAIN_FORBIDDEN_IO_RE.search(code_joined):
+        errs.append(f"{rel}: sim_main.cpp 禁止包含自定义 I/O、打印或子进程调用")
+    if len(code_lines) > 25:
+        errs.append(f"{rel}: sim_main.cpp 非注释代码超长 ({len(code_lines)} 行 > 25)，请直接复用 axi4_template")
+    return errs
 
 
 def check_core_directory(
@@ -133,25 +272,101 @@ def check_core_directory(
             f"cores/{core_name}/core.yaml: metrics_support.cycles_source 必须为 'mmio_timer'（当前为 '{cycles_src}'）"
         )
 
-    # 2. adapter/ 防伪造审计
+    # 1.2 memory_map 6 项平台统一地址契约强校验
+    mmap = doc.get("memory_map") or {}
+    for mk, expected_val in STANDARD_MEMORY_MAP.items():
+        got_val = mmap.get(mk)
+        if got_val != expected_val:
+            got_disp = f"0x{got_val:08x}" if isinstance(got_val, int) else repr(got_val)
+            errors.append(
+                f"cores/{core_name}/core.yaml: memory_map.{mk}={got_disp} 偏离平台标准地址 0x{expected_val:08x}"
+            )
+
+    # 1.5 sim.env 严格白名单与防逃逸/编译覆盖注入审计
+    sim_env = (doc.get("sim") or {}).get("env")
+    if sim_env is not None:
+        if not isinstance(sim_env, dict):
+            errors.append(f"cores/{core_name}/core.yaml: sim.env 必须为键值对象")
+        else:
+            for raw_k, raw_v in sim_env.items():
+                ek = str(raw_k)
+                if ek in FORBIDDEN_ENV_NAMES:
+                    errors.append(
+                        f"cores/{core_name}/core.yaml: sim.env 禁止注入危险系统环境变量 '{ek}'"
+                    )
+                elif ek in FORBIDDEN_SIM_ENV_BUILD_KEYS:
+                    errors.append(
+                        f"cores/{core_name}/core.yaml: sim.env 禁止注入编译/基准覆盖变量 '{ek}'"
+                    )
+                elif ek in FORBIDDEN_SIM_ENV_PATH_KEYS or ek.endswith(FORBIDDEN_SIM_ENV_SUFFIXES):
+                    errors.append(
+                        f"cores/{core_name}/core.yaml: sim.env 禁止注入宿主机路径或仿真器覆盖变量 '{ek}'"
+                    )
+                elif not SAFE_SIM_ENV_KEY_RE.match(ek):
+                    errors.append(
+                        f"cores/{core_name}/core.yaml: sim.env 键 '{ek}' 不在白名单内（仅允许 CORE_CFG_*）"
+                    )
+
+                if not isinstance(raw_v, str):
+                    errors.append(f"cores/{core_name}/core.yaml: sim.env['{ek}'] 必须为字符串")
+                else:
+                    if (
+                        ".." in raw_v
+                        or "/" in raw_v
+                        or "\\" in raw_v
+                        or "$" in raw_v
+                        or "`" in raw_v
+                        or raw_v.startswith(("-", "~"))
+                        or not SAFE_SIM_ENV_VAL_RE.match(raw_v)
+                    ):
+                        errors.append(
+                            f"cores/{core_name}/core.yaml: sim.env['{ek}']='{raw_v}' 包含非法路径、参数或字符注入"
+                        )
+
+    # 2. adapter/ 防伪造与受控 TCB 审计
     adapter_dir = core_dir / "adapter"
+    flist_path = adapter_dir / "rtl_files.f"
     if adapter_dir.is_dir():
-        uses_shared_base = False
+        uses_shared_base = flist_path.is_file()
+        if flist_path.is_file():
+            errors.extend(_validate_rtl_filelist(flist_path, repo_root, core_name))
+        elif is_new_pr_core:
+            errors.append(
+                f"cores/{core_name}/adapter/: 新参评核 PR 必须采用纯声明式 adapter/rtl_files.f 接入平台统一构建入口"
+            )
+
         for fp in sorted(adapter_dir.rglob("*")):
             if not fp.is_file():
                 continue
+            rel_fp = fp.relative_to(repo_root).as_posix()
+            if is_new_pr_core and (
+                fp.suffix.lower() in FORBIDDEN_PR_ADAPTER_EXTS or fp.name in FORBIDDEN_PR_ADAPTER_NAMES
+            ):
+                errors.append(
+                    f"{rel_fp}: 参赛核 PR 禁止提交宿主机可执行脚本或 C/C++ 代码（请改用纯声明式 adapter/rtl_files.f + flow/run_axi4_core.sh）"
+                )
             txt = fp.read_text(encoding="utf-8", errors="replace")
-            if any(k in txt for k in ("axi4_soc_base.hpp", "sim_soc_base.hpp", "axi4_template/sim_main_")):
+            if fp.name == "sim_main.cpp":
+                errors.extend(_validate_sim_main_cpp(fp, repo_root))
+                if '#include "axi4_soc_base.hpp"' in txt:
+                    uses_shared_base = True
+            elif any(k in txt for k in ("axi4_soc_base.hpp", "sim_soc_base.hpp", "axi4_template/sim_main_")):
                 uses_shared_base = True
             for marker in FORGED_HOST_MARKERS:
                 if marker in txt:
                     errors.append(
-                        f"{fp.relative_to(repo_root).as_posix()}: 检测到伪造主机审计日志关键字 '{marker}'"
+                        f"{rel_fp}: 检测到伪造主机审计日志关键字 '{marker}'"
                     )
+            if FORGED_HOST_OBFUSCATED_RE.search(txt):
+                errors.append(
+                    f"{rel_fp}: 检测到疑似拼接伪造主机审计日志模式"
+                )
         if not uses_shared_base:
             errors.append(
-                f"cores/{core_name}/adapter/: 未检测到接入平台共享仿真底座 (axi4_soc_base.hpp / axi4_template)"
+                f"cores/{core_name}/adapter/: 未检测到接入平台共享仿真底座 (adapter/rtl_files.f 或 axi4_soc_base.hpp)"
             )
+    elif is_new_pr_core:
+        errors.append(f"cores/{core_name}/adapter/: 缺少 adapter/ 目录与纯声明式 rtl_files.f")
 
     # 3. sw/ 计时器读取防缩放篡改审计
     sw_dir = core_dir / "sw"
@@ -174,16 +389,30 @@ def check_core_directory(
                         f"{fp.relative_to(repo_root).as_posix()}: 检测到对硬件计时器读数的疑似位移/除法缩放篡改"
                     )
 
-    # 4. flow/run_<core>.sh 编译优化公平性检查
+    # 4. sim.run_script 入口受控性与编译公平性检查
     run_script_rel = str((doc.get("sim") or {}).get("run_script", "")).strip()
     if run_script_rel:
-        if not re.match(r"^flow/run_[a-z0-9][a-z0-9_]*\.sh$", run_script_rel):
+        if is_new_pr_core and run_script_rel != "flow/run_axi4_core.sh":
             errors.append(
-                f"cores/{core_name}/core.yaml: sim.run_script='{run_script_rel}' 必须位于 flow/run_<core>.sh"
+                f"cores/{core_name}/core.yaml: 参赛核 PR 必须使用平台受控入口 sim.run_script='flow/run_axi4_core.sh'（当前为 '{run_script_rel}'）"
+            )
+        if run_script_rel != "flow/run_axi4_core.sh" and not re.match(r"^flow/run_[a-z0-9][a-z0-9_]*\.sh$", run_script_rel):
+            errors.append(
+                f"cores/{core_name}/core.yaml: sim.run_script='{run_script_rel}' 必须为 flow/run_axi4_core.sh 或 flow/run_<core>.sh"
             )
         run_path = repo_root / run_script_rel
-        if run_path.is_file():
-            lines = run_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if run_path.is_file() and run_script_rel != "flow/run_axi4_core.sh":
+            run_txt = run_path.read_text(encoding="utf-8", errors="replace")
+            for marker in FORGED_HOST_MARKERS:
+                if marker in run_txt:
+                    errors.append(
+                        f"{run_script_rel}: 检测到伪造主机审计日志关键字 '{marker}'"
+                    )
+            if FORGED_HOST_OBFUSCATED_RE.search(run_txt):
+                errors.append(
+                    f"{run_script_rel}: 检测到疑似拼接伪造主机审计日志模式"
+                )
+            lines = run_txt.splitlines()
             in_cm_o3 = False
             for lineno, raw in enumerate(lines, 1):
                 stripped = raw.strip()
@@ -211,20 +440,22 @@ def check_pr_changed_paths(changed_files: list[str], maintainer_mode: bool = Fal
         if m1 and m1.group(1) not in ("common", "picorv32"):
             pr_cores.add(m1.group(1))
         m2 = re.match(r"^flow/run_([a-z0-9][a-z0-9_]*)\.sh$", f)
-        if m2 and m2.group(1) != "picorv32":
+        if m2 and m2.group(1) not in ("picorv32", "axi4_core"):
             pr_cores.add(m2.group(1))
 
     if maintainer_mode or not pr_cores:
         return [], sorted(pr_cores)
 
-    # 当 PR 涉及参赛新核提交时，强制锁定只允许修改所属新核目录、对应 run 脚本与 THIRD_PARTY_NOTICES.md
+    # 当 PR 涉及参赛新核提交时，强制锁定只允许修改所属新核目录与 THIRD_PARTY_NOTICES.md（禁止提交自定义 flow/run_<core>.sh）
     violations: list[str] = []
-    allowed_exact = {"THIRD_PARTY_NOTICES.md"} | {f"flow/run_{c}.sh" for c in pr_cores}
+    allowed_exact = {"THIRD_PARTY_NOTICES.md"}
     allowed_prefixes = tuple(f"cores/{c}/" for c in pr_cores)
     for f in norm_files:
         if f in allowed_exact or f.startswith(allowed_prefixes):
             continue
-        if f.startswith(PROTECTED_PREFIXES):
+        if f.startswith("flow/"):
+            violations.append(f"参赛核 PR 禁止新增或修改自定义运行脚本（请统一复用 flow/run_axi4_core.sh）: {f}")
+        elif f.startswith(PROTECTED_PREFIXES):
             violations.append(f"参赛核 PR 严禁修改受保护平台文件: {f}")
         else:
             violations.append(f"参赛核 PR 包含越界修改路径: {f}")

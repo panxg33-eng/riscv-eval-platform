@@ -14,27 +14,35 @@
 
 ---
 
-## 二、新核接入必备目录结构
+## 二、新核接入必备目录结构（平台受控纯声明式 AXI4 接入）
 
-优先复用平台统一提供的 **Full AXI4 / AXI4-Lite 免写 C++ 对接模板**（[`cores/common/axi4_template/`](../cores/common/axi4_template/README.md)），完整实装范例可参考内置基线核 [`cores/picorv32/`](../cores/picorv32/)：
+所有新提交参评核统一通过平台受保护的 **Full AXI4 / AXI4-Lite 通用构建与运行入口**（[`cores/common/build_axi4_sim.sh`](../cores/common/build_axi4_sim.sh) + [`flow/run_axi4_core.sh`](../flow/run_axi4_core.sh) + [`cores/common/axi4_template/`](../cores/common/axi4_template/README.md)）接入，**严禁参赛 PR 提交任何宿主机可执行 Shell 或 C/C++ 代码**（内置基线核 [`cores/picorv32/`](../cores/picorv32/) 保留传统范例兼容）：
 
 ```text
 cores/<core_name>/
-├── core.yaml               # 处理器声明文件（必须通过 platform/schemas/core.schema.json 校验）
+├── core.yaml               # 处理器声明文件（sim.run_script 固定填 flow/run_axi4_core.sh）
 ├── adapter/
-│   ├── <core>_soc.v/.sv    # 顶层桥接包装（对齐单口 m_axi_* 或双口 i_axi_* + d_axi_* 标准端口）
-│   ├── sim_main.cpp        # 固定调用 cores/common/axi4_soc_base.hpp 标准驱动入口
-│   └── build_sim.sh        # 编译 Verilator 仿真器至 $HOME/<core>-build/V<core>_soc
+│   ├── <core>_soc.sv       # 顶层 RTL 桥接包装（对齐单口 m_axi_* 或双口 i_axi_* + d_axi_* 标准端口）
+│   └── rtl_files.f         # 纯声明式 RTL 清单（rtl:/adapter:/incdir:/define:，由平台 build_axi4_sim.sh 解析）
 └── sw/                     # 裸机启动与平台标准 MMIO 运行时（必须与平台计时/串口契约严格一致）
     ├── crt0.S              # 复位入口 0x00100080、初始化栈与 .bss、跳转 main
     ├── link.ld             # 统一 SRAM 起始 0x00100000，容量 1 MB
     ├── simple_system_regs.h / simple_system_common.{h,c}
     └── riscv_test.h
-flow/
-└── run_<core_name>.sh      # 基于 flow/run_picorv32.sh 模板的交叉编译与仿真调度入口
 ```
 
-> **提交路径白名单约束**：参赛 PR 仅允许新增或修改所属 `cores/<core_name>/`、`flow/run_<core_name>.sh` 及 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) 中的许可证声明，严禁修改 `platform/`、`cores/common/`、`bench/`、`scripts/`、`history/` 或 `.github/`。
+> **提交路径白名单与防作弊 TCB 约束**：参赛 PR 仅允许新增或修改所属 `cores/<core_name>/` 及 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) 中的许可证声明，严禁新增自定义 `flow/run_<core_name>.sh`、严禁在 `cores/<core_name>/adapter/` 下提交 `.sh`/`.cpp`/`.c`/`.py`/`Makefile` 等宿主机可执行代码，亦严禁修改 `platform/`、`cores/common/`、`bench/`、`scripts/`、`history/` 或 `.github/`。
+
+`cores/<core_name>/adapter/rtl_files.f` 声明式示例：
+
+```text
+# 引入上游 RTL 目录（相对上游仓库根）与适配器顶层包装（相对 adapter/）
+incdir:rtl:rtl/include
+define:ENABLE_MUL=1
+rtl:rtl/my_core_pkg.sv
+rtl:rtl/my_core_top.sv
+adapter:my_core_soc.sv
+```
 
 ---
 
@@ -106,7 +114,10 @@ memory_map:
   timer_base: 0x00030000
 sim:
   backend: verilator
-  run_script: flow/run_my_core.sh
+  run_script: flow/run_axi4_core.sh
+  bus_topology: single       # single (单口 m_axi_*) | dual (哈佛双口 i_axi_* + d_axi_*)
+  top_module: my_core_soc
+  rtl_filelist: cores/my_core/adapter/rtl_files.f
   log_file: my_core_sim.log
   timeout_regex: 'Simulation timeout of \d+ cycles reached'
   cycle_scale: 1
@@ -124,22 +135,22 @@ provenance:
 在发起 PR 前，请在本地 Linux 环境依次验证以下 4 项准入门禁：
 
 ```bash
-# 1. 克隆锁定版本的上游 RTL 到同级目录并构建 Verilator 仿真器
+# 1. 克隆锁定版本的上游 RTL 到同级目录并通过平台统一受控脚本构建 Verilator 仿真器
 git clone https://github.com/org/my_core.git ../_my_core_local
 git -C ../_my_core_local checkout <40位Commit_SHA>
-bash cores/my_core/adapter/build_sim.sh
+bash cores/common/build_axi4_sim.sh --core my_core
 
 # 2. 运行安全扫描、PR 策略门禁与 Schema 校验
 python3 scripts/check_sensitive_files.py --mode git
 python3 scripts/check_pr_policy.py --core my_core
 python3 platform/validate_schema.py cores/*/core.yaml platform/suites/*.yaml bench/*/*/test.yaml
 
-# 3. 硬件 ISA 真伪探针核验（确认无扩展或特权级虚报）
-python3 platform/isa_probe.py --core my_core
+# 3. 硬件 ISA 真伪探针核验（确认无扩展或特权级虚报；第三方核推荐启用 --sandbox docker）
+python3 platform/isa_probe.py --core my_core --sandbox docker
 
 # 4. 公开 28 项 L1 功能合规全集 + 随机总线反压准入测试
-python3 platform/runner.py --core my_core --suite-file platform/suites/full.yaml --verify-isa -j 4
-python3 platform/runner.py --core my_core --suite-file platform/suites/smoke.yaml --mem-stall-seed 42 --mem-stall-max 3 -j 4
+python3 platform/runner.py --core my_core --suite-file platform/suites/full.yaml --verify-isa --sandbox docker -j 4
+python3 platform/runner.py --core my_core --suite-file platform/suites/smoke.yaml --sandbox docker --mem-stall-seed 42 --mem-stall-max 3 -j 4
 ```
 
 若任一公开测试出现失败，可运行 `python3 platform/repro.py --core my_core --wave` 自动打包带 `.vcd` 波形、反汇编与串口日志的独立复现包进行定位；全部通过后推送特性分支 `feat/cores-<core_name>` 并向 `main` 发起 Pull Request。

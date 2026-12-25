@@ -365,6 +365,7 @@ jobs:
     needs: gate-static
     if: ${{ needs.gate-static.outputs.has_cores == 'true' }}
     runs-on: ubuntu-latest
+    environment: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'formal-leaderboard' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -429,7 +430,7 @@ jobs:
           if src_dir.parent != repo.parent or src_dir == repo:
               raise SystemExit(f"[SECURITY] Resolved src_dir escapes sibling boundary: {src_dir}")
 
-          build_txt = build_sh.read_text(encoding="utf-8", errors="ignore")
+          build_txt = build_sh.read_text(encoding="utf-8", errors="ignore") if build_sh.is_file() else ""
           lang = str(microarch.get("language", "")).strip().lower()
           need_ghdl = "true" if (lang == "vhdl" or "ghdl" in build_txt) else "false"
           need_fusesoc = "true" if "fusesoc" in build_txt else "false"
@@ -512,6 +513,13 @@ jobs:
           fi
           python3 platform/sandbox.py build-sim --core "$TARGET_CORE" --rtl-dir "$CORE_SRC_DIR"
 
+      - name: Run hardware ISA probe in network-disabled Docker sandbox (${{ matrix.core }} vs baseline)
+        run: |
+          python3 platform/isa_probe.py \
+            --core "${BASELINE_CORE},${TARGET_CORE}" \
+            --sandbox docker \
+            -j 4
+
       - name: Fetch private hidden performance benchmark suite (if configured)
         env:
           HIDDEN_BENCH_REPO: ${{ secrets.HIDDEN_BENCH_REPO }}
@@ -523,7 +531,14 @@ jobs:
             echo "::add-mask::$HIDDEN_BENCH_REPO"
             REPO_SPEC="${HIDDEN_BENCH_REPO#https://github.com/}"
             REPO_SPEC="${REPO_SPEC%.git}"
-            git clone --depth 1 --quiet "https://x-access-token:${HIDDEN_BENCH_TOKEN}@github.com/${REPO_SPEC}.git" "$HIDDEN_DIR"
+            AUTH_B64="$(printf 'x-access-token:%s' "$HIDDEN_BENCH_TOKEN" | base64 | tr -d '\n')"
+            echo "::add-mask::$AUTH_B64"
+            trap 'unset AUTH_B64; rm -rf "$HIDDEN_DIR/.git"' EXIT
+            git -c http.extraheader="AUTHORIZATION: basic ${AUTH_B64}" \
+              clone --depth 1 --quiet "https://github.com/${REPO_SPEC}.git" "$HIDDEN_DIR"
+            unset AUTH_B64
+            rm -rf "$HIDDEN_DIR/.git"
+            test ! -e "$HIDDEN_DIR/.git"
             chmod 700 "$HIDDEN_DIR"
             echo "HIDDEN_BENCH_DIR=$HIDDEN_DIR" >> "$GITHUB_ENV"
             echo "[INFO] Private hidden performance suite mounted for sandboxed anti-cheat evaluation."
@@ -547,7 +562,6 @@ jobs:
           set +e
           python3 platform/runner.py \
             --compare "${BASELINE_CORE},${TARGET_CORE}" \
-            --verify-isa \
             --suite-file "$SUITE_FILE" \
             --sandbox docker \
             "${EXTRA_MEM_ARGS[@]}" \
@@ -563,7 +577,7 @@ jobs:
 
       - name: Run deterministic random bus backpressure admission check (${{ matrix.core }})
         run: |
-          if ! grep -qE "sim_soc_base\.hpp|axi4_soc_base\.hpp|axi4_template/sim_main_|--mem-stall-seed" "cores/${TARGET_CORE}/adapter/"* 2>/dev/null; then
+          if [ ! -f "cores/${TARGET_CORE}/adapter/rtl_files.f" ] && ! grep -qE "sim_soc_base\.hpp|axi4_soc_base\.hpp|axi4_template/sim_main_|--mem-stall-seed" "cores/${TARGET_CORE}/adapter/"* 2>/dev/null; then
             echo "[INFO] ${TARGET_CORE} 未接入共享底座总线反压接口，跳过随机反压冒烟检查。"
             exit 0
           fi
@@ -782,6 +796,9 @@ jobs:
           probe = json.loads((out_dir / "isa_probe.json").read_text(encoding="utf-8"))
           assert probe.get("status") in ("VERIFIED", "WARN_UNDECLARED"), (
               f"ISA probe failed for {core}: {probe.get('status')}"
+          )
+          assert (probe.get("sandbox") or {}).get("mode") == "docker", (
+              f"Expected ISA probe to run in docker sandbox for {core}, got {probe.get('sandbox')}"
           )
 
           prov = json.loads((out_dir / "provenance.json").read_text(encoding="utf-8"))

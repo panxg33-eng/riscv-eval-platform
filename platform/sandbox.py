@@ -116,7 +116,10 @@ CORE_SIM_DEFAULTS: dict[str, tuple[str, str]] = {
     "vexriscv": ("VEXRISCV_SIM", "vexriscv-build/Vvexriscv_soc"),
 }
 
-# 传递入容器的受控白名单环境变量（不透传宿主机敏感凭据/代理/SSH 等环境）
+# 允许按需只读挂载外部 Ibex 公共软件目录的受控核白名单
+IBEX_ALLOWED_CORES = frozenset({"ibex", "ibex_rv32i", "ibex_rv32im"})
+
+# 传递入容器的受控白名单环境变量（不透传宿主机敏感凭据/代理/SSH/CC 等环境）
 ALLOWED_PASSTHROUGH_ENV_KEYS = (
     "ARCH",
     "OPT",
@@ -125,11 +128,100 @@ ALLOWED_PASSTHROUGH_ENV_KEYS = (
     "EMBENCH_GSF",
     "IBEX_TRACE",
     "WAVE",
+    "PC_HIST",
+    "CORE_NAME",
+    "CORE_LOG_FILE",
     "MEM_LATENCY",
     "MEM_STALL_SEED",
     "MEM_STALL_MAX",
-    "CC",
 )
+
+# core.yaml sim.env 纵深防御白名单与禁词集合（防止宿主机路径挂载逃逸、环境变量劫持与编译参数注入）
+SAFE_CORE_ENV_KEY_RE = re.compile(r"^CORE_CFG_[A-Z0-9_]{1,48}$")
+SAFE_CORE_ENV_VAL_RE = re.compile(r"^(?:[A-Za-z0-9_]+(?:[.=][A-Za-z0-9_]+)*)?$")
+SAFE_EXTRA_CFLAG_TOKEN_RE = re.compile(r"^-[DfW][A-Za-z0-9_=.-]+$")
+FORBIDDEN_EXTRA_CFLAG_TOKENS = frozenset({"-O3", "-Ofast", "-flto"})
+FORBIDDEN_CORE_ENV_KEYS = frozenset({
+    "BASH_ENV",
+    "ENV",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "PATH",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "GIT_ASKPASS",
+    "GIT_SSH_COMMAND",
+    "GIT_CONFIG_GLOBAL",
+    "HOME",
+    "GITHUB_ENV",
+    "GITHUB_PATH",
+    "SHELLOPTS",
+    "PS4",
+    "TMPDIR",
+    "OUT_ROOT",
+    "IBEX_DIR",
+    "LOAD_DATA",
+    "DUMP_MEM",
+    "WAVE",
+    "WAVE_FILE",
+    "PC_HIST",
+    "CORE_NAME",
+    "CORE_LOG_FILE",
+    "CC",
+    "CXX",
+    "CFLAGS",
+    "CXXFLAGS",
+    "LDFLAGS",
+    "OPT",
+    "ARCH",
+    "EXTRA_CFLAGS",
+    "CM_ITERS",
+    "EMBENCH_GSF",
+    "MEM_LATENCY",
+    "MEM_STALL_SEED",
+    "MEM_STALL_MAX",
+})
+FORBIDDEN_CORE_ENV_SUFFIXES = ("_SIM", "_DIR", "_BUILD_DIR", "_ROOT", "_PATH")
+
+
+def validate_core_env(core_env: dict[str, Any] | None) -> dict[str, str]:
+    """内核层校验 core.yaml sim.env，严格拦截危险系统变量、编译覆盖、*_SIM 与任意路径注入。"""
+    if not core_env:
+        return {}
+    if not isinstance(core_env, dict):
+        raise ValueError("安全红线：core.yaml sim.env 必须为键值映射")
+    validated: dict[str, str] = {}
+    for raw_k, raw_v in core_env.items():
+        if not isinstance(raw_k, str) or not isinstance(raw_v, str):
+            raise ValueError(f"安全红线：core.yaml sim.env 仅允许字符串键值，收到 {raw_k!r}={raw_v!r}")
+        if raw_k in FORBIDDEN_CORE_ENV_KEYS or raw_k.endswith(FORBIDDEN_CORE_ENV_SUFFIXES):
+            raise ValueError(f"安全红线：禁止在 core.yaml sim.env 中声明受控或危险环境变量 '{raw_k}'")
+        if not SAFE_CORE_ENV_KEY_RE.match(raw_k):
+            raise ValueError(f"安全红线：core.yaml sim.env 仅允许 CORE_CFG_* 白名单键，拒绝 '{raw_k}'")
+        if (
+            ".." in raw_v
+            or "/" in raw_v
+            or "\\" in raw_v
+            or "$" in raw_v
+            or "`" in raw_v
+            or raw_v.startswith(("-", "~"))
+            or not SAFE_CORE_ENV_VAL_RE.match(raw_v)
+        ):
+            raise ValueError(f"安全红线：core.yaml sim.env['{raw_k}'] 包含非法路径或参数注入值 '{raw_v}'")
+        validated[raw_k] = raw_v
+    return validated
+
+
+def validate_extra_cflags(raw_flags: str) -> str:
+    """校验透传给容器的平台受控 EXTRA_CFLAGS，拦截高阶优化覆盖与 Shell 元字符注入。"""
+    tokens = raw_flags.split()
+    for tok in tokens:
+        if tok in FORBIDDEN_EXTRA_CFLAG_TOKENS or tok.startswith("-flto=") or tok.startswith("-O"):
+            raise ValueError(f"安全红线：EXTRA_CFLAGS 禁止注入高阶优化覆盖参数 '{tok}'")
+        if not SAFE_EXTRA_CFLAG_TOKEN_RE.match(tok):
+            raise ValueError(f"安全红线：EXTRA_CFLAGS 包含未授权参数或非法字符 '{tok}'")
+    return " ".join(tokens)
 
 SIZE_RE = re.compile(r"^\s*(\d+)\s*([bBkKmMgG]?)\s*$")
 SIZE_MULTIPLIERS = {
@@ -367,23 +459,18 @@ def resolve_core_sim_host_path(
 ) -> tuple[str | None, Path | None]:
     """解析被测核的 Verilator 仿真器环境变量名与宿主机二进制路径。
 
-    优先级：
-      1. 宿主机环境变量显式覆盖（如 `PICORV32_SIM=/tmp/picorv32-build/Vpicorv32_soc`）
+    安全红线：严禁采信 core.yaml sim.env 中声明的任何 *_SIM 或宿主机路径。
+    解析优先级：
+      1. 宿主机/CI 显式环境变量覆盖（如 `PICORV32_SIM=/tmp/picorv32-build/Vpicorv32_soc`）
       2. 容器预构建仿真器缓存（`build/.sandbox_sim/<core>/<sim_name>`，确保与镜像 glibc 100% 匹配）
-      3. `core.yaml` 中声明的 `sim.env`（如 `ibex_rv32i` 的 `IBEX_SIM`）
-      4. `CORE_SIM_DEFAULTS` 中的标准默认路径（`$HOME/...`）
+      3. `CORE_SIM_DEFAULTS` 中的标准默认路径（`$HOME/<core>-build/...`）
     """
+    validate_core_env(core_env)
     env_src = host_env if host_env is not None else os.environ
-    default_var, default_home_rel = CORE_SIM_DEFAULTS.get(
+    sim_var, default_home_rel = CORE_SIM_DEFAULTS.get(
         core_name,
         (f"{core_name.upper()}_SIM", f"{core_name}-build/V{core_name}_soc"),
     )
-
-    sim_var = default_var
-    for k in core_env:
-        if k.endswith("_SIM"):
-            sim_var = k
-            break
 
     # 1. 显式宿主机环境变量覆盖
     explicit = env_src.get(sim_var)
@@ -401,11 +488,7 @@ def resolve_core_sim_host_path(
             if cand.is_file() and cand.name.startswith("V") and not cand.suffix:
                 return sim_var, cand
 
-    # 3. core.yaml sim.env
-    if sim_var in core_env and core_env[sim_var]:
-        return sim_var, Path(os.path.expanduser(os.path.expandvars(core_env[sim_var]))).resolve()
-
-    # 4. 标准 $HOME 默认路径
+    # 3. 标准 $HOME 默认路径
     return sim_var, (Path.home() / default_home_rel).resolve()
 
 
@@ -445,6 +528,7 @@ def build_docker_test_cmd(
       - 透传白名单环境变量并将 `LOAD_DATA`/`DUMP_MEM` 路径自动重写为容器内路径。
     """
     cfg.validate()
+    safe_core_env = validate_core_env(core_env)
     eff_docker_bin = resolve_effective_docker_bin(cfg.docker_bin)
     cname = container_name or f"riscv-eval-{uuid.uuid4().hex[:12]}"
     repo_res = repo_root.resolve()
@@ -504,19 +588,43 @@ def build_docker_test_cmd(
         mounts.append(_container_mount_arg(sim_host_path, sim_container_path, readonly=True, docker_bin=eff_docker_bin))
         container_env[sim_var] = sim_container_path
 
-    # 3) Ibex 软件公共目录按需只读挂载（run_ibex.sh 需要 $IBEX_DIR/examples/sw/simple_system/common）
-    if core_name.startswith("ibex") or "IBEX_DIR" in core_env or "IBEX_DIR" in exec_env:
-        ibex_dir_raw = exec_env.get("IBEX_DIR") or core_env.get("IBEX_DIR") or str(repo_res.parent / "_ibex_local")
-        ibex_dir = Path(os.path.expanduser(os.path.expandvars(ibex_dir_raw))).resolve()
-        if ibex_dir.is_dir():
+    # 3) Ibex 软件公共目录按需只读挂载（仅限受控 Ibex 核，绝不读取 core.yaml sim.env["IBEX_DIR"]）
+    if core_name in IBEX_ALLOWED_CORES:
+        default_ibex_dir = (repo_res.parent / "_ibex_local").resolve()
+        host_ibex_raw = os.environ.get("IBEX_DIR", "").strip()
+        ibex_dir: Path | None = None
+        if host_ibex_raw:
+            cand_ibex = Path(os.path.expanduser(os.path.expandvars(host_ibex_raw))).resolve()
+            if cand_ibex == default_ibex_dir or (
+                cand_ibex.is_dir() and (cand_ibex / "examples" / "sw" / "simple_system" / "common").is_dir()
+            ):
+                ibex_dir = cand_ibex
+        elif default_ibex_dir.is_dir():
+            ibex_dir = default_ibex_dir
+        if ibex_dir is not None and ibex_dir.is_dir():
             mounts.append(_container_mount_arg(ibex_dir, "/ext_rtl/ibex", readonly=True, docker_bin=eff_docker_bin))
             container_env["IBEX_DIR"] = "/ext_rtl/ibex"
 
-    # 4) 白名单受控环境变量透传
+    # 4) 白名单受控环境变量透传（移除 CC，并对 EXTRA_CFLAGS / PC_HIST / CORE_NAME / CORE_LOG_FILE 做强约束）
     for k in ALLOWED_PASSTHROUGH_ENV_KEYS:
         val = exec_env.get(k)
         if val is not None and val != "":
-            container_env[k] = str(val)
+            sval = str(val)
+            if k == "EXTRA_CFLAGS":
+                sval = validate_extra_cflags(sval)
+            elif k == "PC_HIST":
+                if sval not in ("0", "1"):
+                    raise ValueError(f"安全红线：沙箱模式下 PC_HIST 仅允许 '0' 或 '1'，拒绝 '{sval}'")
+            elif k == "CORE_NAME":
+                if sval != core_name:
+                    raise ValueError(f"安全红线：CORE_NAME='{sval}' 与受控核名 '{core_name}' 不一致")
+            elif k == "CORE_LOG_FILE":
+                if not re.match(r"^[A-Za-z0-9_.-]+$", sval) or ".." in sval:
+                    raise ValueError(f"安全红线：非法 CORE_LOG_FILE='{sval}'")
+            container_env[k] = sval
+    container_env.setdefault("CORE_NAME", core_name)
+    for ck, cv in safe_core_env.items():
+        container_env[ck] = cv
 
     # 5) 路径重写：LOAD_DATA / DUMP_MEM / WAVE_FILE
     extra_input_idx = 0
@@ -769,13 +877,23 @@ def build_sim_in_sandbox(
     eff_docker_bin = resolve_effective_docker_bin(cfg.docker_bin)
 
     core_yaml = repo_root / "cores" / core_name / "core.yaml"
+    rtl_filelist = repo_root / "cores" / core_name / "adapter" / "rtl_files.f"
     build_sh = repo_root / "cores" / core_name / "adapter" / "build_sim.sh"
-    if not core_yaml.is_file() or not build_sh.is_file():
-        return False, None, f"未找到 {core_name} 的 core.yaml 或 adapter/build_sim.sh"
+    platform_builder = repo_root / "cores" / "common" / "build_axi4_sim.sh"
+    if not core_yaml.is_file():
+        return False, None, f"未找到 {core_name} 的 core.yaml"
+    use_platform_builder = rtl_filelist.is_file() or not build_sh.is_file()
+    if use_platform_builder:
+        if not (rtl_filelist.is_file() and platform_builder.is_file()):
+            return False, None, f"未找到 {core_name} 的声明式 adapter/rtl_files.f 或平台构建脚本 build_axi4_sim.sh"
+    elif not build_sh.is_file():
+        return False, None, f"未找到 {core_name} 的 adapter/build_sim.sh"
 
     doc = yaml.safe_load(core_yaml.read_text(encoding="utf-8")) or {}
     src_cfg = doc.get("source") or {}
     local_env = str(src_cfg.get("local_env") or f"{core_name.upper()}_DIR")
+    if local_env in FORBIDDEN_CORE_ENV_KEYS or not re.match(r"^[A-Z][A-Z0-9_]*_DIR$", local_env):
+        return False, None, f"core.yaml source.local_env 非法: {local_env!r}"
     default_local = str(src_cfg.get("default_local_dir") or f"../_{core_name}_local")
     host_rtl = (
         rtl_dir.resolve()
@@ -814,6 +932,20 @@ def build_sim_in_sandbox(
     ]
     if hasattr(os, "getuid") and hasattr(os, "getgid") and not _is_windows_docker_cli(eff_docker_bin):
         cmd.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
+    if use_platform_builder:
+        build_entry = [
+            "bash",
+            "/workspace/cores/common/build_axi4_sim.sh",
+            "--core",
+            core_name,
+            "--rtl-dir",
+            "/ext_rtl",
+            "--out-dir",
+            "/sim_out",
+        ]
+    else:
+        build_entry = ["bash", f"/workspace/cores/{core_name}/adapter/build_sim.sh"]
+
     cmd.extend([
         "-v", _container_mount_arg(repo_root, "/workspace", readonly=True, docker_bin=eff_docker_bin),
         "-v", _container_mount_arg(host_rtl, "/ext_rtl", readonly=True, docker_bin=eff_docker_bin),
@@ -822,8 +954,7 @@ def build_sim_in_sandbox(
         "-e", f"{local_env}=/ext_rtl",
         "-e", f"{build_dir_env}=/sim_out",
         cfg.image,
-        "bash",
-        f"/workspace/cores/{core_name}/adapter/build_sim.sh",
+        *build_entry,
     ])
 
     res = execute_docker_command(cmd, cname, eff_docker_bin, timeout_s=600.0)

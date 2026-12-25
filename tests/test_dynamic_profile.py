@@ -150,7 +150,7 @@ class TestDynamicProfileEngine(unittest.TestCase):
             self.assertEqual(rep2["categories"]["Branch"]["count"], 1)
             self.assertEqual(rep2["categories"]["System"]["count"], 1)
 
-    def test_aggregate_and_w63_redaction_in_markdown(self) -> None:
+    def test_aggregate_and_hidden_redaction_in_markdown(self) -> None:
         p1 = {
             "name": "m_edge",
             "suite": "custom",

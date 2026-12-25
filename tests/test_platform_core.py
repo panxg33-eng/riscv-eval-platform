@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -471,7 +472,9 @@ class TestSceneAProvenance(unittest.TestCase):
             td_p = Path(td)
             rtl_dir = td_p / "upstream_rtl"
             commit = self._init_temp_git_rtl(rtl_dir)
-            core_yaml = self._write_temp_core_yaml(td_p / "core.yaml", commit)
+            core_yaml_dir = td_p / "picorv32"
+            core_yaml_dir.mkdir()
+            core_yaml = self._write_temp_core_yaml(core_yaml_dir / "core.yaml", commit)
 
             sim_bin = td_p / "Vpicorv32_soc"
             sim_bin.write_bytes(b"\x7fELFmock-sim-binary")
@@ -539,6 +542,7 @@ class TestSceneAProvenance(unittest.TestCase):
                 check_artifacts=True,
                 build_dir=bdir,
                 require_snapshot=True,
+                sim_bin=sim_bin,
             )
             self.assertTrue(ok, f"Verification failed: {checks}")
 
@@ -635,7 +639,9 @@ class TestSceneAProvenance(unittest.TestCase):
             td_p = Path(td)
             rtl_dir = td_p / "upstream_rtl"
             commit = self._init_temp_git_rtl(rtl_dir)
-            core_yaml = self._write_temp_core_yaml(td_p / "core.yaml", commit)
+            core_yaml_dir = td_p / "picorv32"
+            core_yaml_dir.mkdir()
+            core_yaml = self._write_temp_core_yaml(core_yaml_dir / "core.yaml", commit)
             snap_dir = td_p / "snaps"
             doc, prov_path = provenance.generate_provenance(
                 core_name="picorv32",
@@ -670,6 +676,73 @@ class TestSceneAProvenance(unittest.TestCase):
                 tf.add(payload_file, arcname="../escape.txt")
             with self.assertRaises(ValueError):
                 provenance.safe_extract_snapshot(evil_tar, td_p / "safe_dest")
+
+    def test_provenance_redacts_host_absolute_paths_and_verifies_external_binary(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="prov_redact_host_") as td:
+            td_p = Path(td).resolve()
+            rtl_dir = td_p / "upstream_rtl"
+            commit = self._init_temp_git_rtl(rtl_dir)
+            core_yaml_dir = td_p / "picorv32"
+            core_yaml_dir.mkdir()
+            core_yaml = self._write_temp_core_yaml(core_yaml_dir / "core.yaml", commit)
+
+            sim_bin = td_p / "Vpicorv32_soc"
+            sim_bin.write_bytes(b"\x7fELF-local-sim-binary")
+            bdir = td_p / "local_build"
+            bdir.mkdir()
+            (bdir / "results.json").write_text(json.dumps({"results": []}), encoding="utf-8")
+            (bdir / "isa_probe.json").write_text(json.dumps({"status": "VERIFIED"}), encoding="utf-8")
+
+            doc, out_p = provenance.generate_provenance(
+                core_name="picorv32",
+                rtl_dir=rtl_dir,
+                sim_bin=sim_bin,
+                build_dir=bdir,
+                out_path=bdir / "provenance.json",
+                strict=True,
+                core_yaml_override=core_yaml,
+                env={},
+            )
+            self.assertEqual(doc["simulator"]["binary_path"], "<external>/Vpicorv32_soc")
+            self.assertEqual(doc["benchmark_artifacts"]["results_json_path"], "<external>/results.json")
+            self.assertEqual(doc["benchmark_artifacts"]["isa_probe_json_path"], "<external>/isa_probe.json")
+            self.assertEqual(doc["core"]["core_yaml_path"], "<external>/core.yaml")
+
+            raw_json = out_p.read_text(encoding="utf-8")
+            for forbidden in ("/home/", "/Users/", "C:\\", "D:\\", str(td_p), "prov_redact_host_"):
+                self.assertNotIn(forbidden, raw_json)
+
+            # 仓内仿真器路径应保留相对 POSIX 路径
+            in_repo_rel = provenance.sanitize_provenance_path(
+                REPO_ROOT / "build" / ".sandbox_sim" / "picorv32" / "Vpicorv32_soc"
+            )
+            self.assertEqual(in_repo_rel, "build/.sandbox_sim/picorv32/Vpicorv32_soc")
+
+            # Schema 拒绝宿主机绝对路径，放行脱敏占位与仓内相对路径
+            win_drive = "C" + ":\\"
+            for bad_bp in (
+                "/home/sample/picorv32-build/Vpicorv32_soc",
+                "/Users/sample/Vpicorv32_soc",
+                f"{win_drive}work\\Vpicorv32_soc",
+                "D:/work/Vpicorv32_soc",
+            ):
+                bad_doc = copy.deepcopy(doc)
+                bad_doc["simulator"]["binary_path"] = bad_bp
+                self.assertTrue(len(provenance.validate_provenance_doc(bad_doc)) > 0, f"must reject {bad_bp}")
+
+            # 仓外脱敏路径下，verify_provenance(--sim-bin) 仍可校验二进制完好性与篡改检测
+            ok_match, checks_match = provenance.verify_provenance(
+                out_p, rtl_dir=rtl_dir, check_artifacts=True, build_dir=bdir, sim_bin=sim_bin
+            )
+            self.assertTrue(ok_match, f"Expected pass with matching sim_bin: {checks_match}")
+            self.assertTrue(any(c["check"] == "sim_binary_sha256" and c["status"] == "PASS" for c in checks_match))
+
+            sim_bin.write_bytes(b"\x7fELF-tampered-binary")
+            ok_tamper, checks_tamper = provenance.verify_provenance(
+                out_p, rtl_dir=rtl_dir, check_artifacts=True, build_dir=bdir, sim_bin=sim_bin
+            )
+            self.assertFalse(ok_tamper)
+            self.assertTrue(any(c["check"] == "sim_binary_sha256" and c["status"] == "FAIL" for c in checks_tamper))
 
 
 class TestRV32UCRvcSuiteSelection(unittest.TestCase):
@@ -807,6 +880,238 @@ class TestAntiCheatAndPRPolicy(unittest.TestCase):
             self.assertIn("伪造主机审计日志", joined)
             self.assertIn("位移/除法缩放篡改", joined)
             self.assertIn("高阶优化参数", joined)
+
+    def test_sim_env_injection_blocked_by_schema_and_pr_policy(self) -> None:
+        import importlib.util
+
+        validator = runner.load_validator(runner.CORE_SCHEMA_PATH)
+        base_doc = yaml.safe_load((REPO_ROOT / "cores" / "picorv32" / "core.yaml").read_text(encoding="utf-8"))
+
+        # 1) Schema 层独立拦截危险系统变量、宿主机路径挂载、*_SIM 与编译覆盖参数
+        malicious_envs = [
+            {"IBEX_DIR": "/etc"},
+            {"MYCORE_SIM": "/etc/passwd"},
+            {"EXTRA_CFLAGS": "-O3"},
+            {"BASH_ENV": "/tmp/pwn.sh"},
+            {"CC": "/tmp/fake_gcc"},
+            {"OUT_ROOT": "/tmp"},
+            {"CORE_CFG_TRAV": "../secret"},
+            {"CORE_CFG_FLAG": "-O3"},
+            {"UNLISTED_KEY": "1"},
+        ]
+        for bad in malicious_envs:
+            doc = copy.deepcopy(base_doc)
+            doc["sim"]["env"] = bad
+            errs = list(validator.iter_errors(doc))
+            self.assertTrue(len(errs) > 0, f"core.schema.json must reject malicious sim.env={bad}")
+
+        # 合法的受控标量白名单键应通过 Schema 校验
+        ok_doc = copy.deepcopy(base_doc)
+        ok_doc["sim"]["env"] = {"CORE_CFG_MODE": "fast", "CORE_CFG_VER": "1.2"}
+        self.assertEqual(list(validator.iter_errors(ok_doc)), [])
+
+        # 2) check_pr_policy.py 策略门禁层独立拦截同一批恶意 sim.env
+        spec = importlib.util.spec_from_file_location(
+            "check_pr_policy", REPO_ROOT / "scripts" / "check_pr_policy.py"
+        )
+        assert spec and spec.loader
+        pol = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pol)
+
+        with tempfile.TemporaryDirectory(prefix="sim_env_policy_ut_") as td:
+            fake_repo = Path(td)
+            cdir = fake_repo / "cores" / "evil_env_core"
+            (cdir / "adapter").mkdir(parents=True)
+            (fake_repo / "flow").mkdir(parents=True)
+            (cdir / "adapter" / "sim_main.cpp").write_text('#include "axi4_soc_base.hpp"\n', encoding="utf-8")
+            (fake_repo / "flow" / "run_evil_env_core.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+
+            evil_doc = copy.deepcopy(base_doc)
+            evil_doc["name"] = "evil_env_core"
+            evil_doc["sim"]["run_script"] = "flow/run_evil_env_core.sh"
+            evil_doc["sim"]["env"] = {
+                "IBEX_DIR": "/etc",
+                "MYCORE_SIM": "/etc/passwd",
+                "EXTRA_CFLAGS": "-O3",
+                "BASH_ENV": "/tmp/pwn.sh",
+                "CC": "/tmp/fake_gcc",
+                "CORE_CFG_BAD": "../secret",
+            }
+            (cdir / "core.yaml").write_text(yaml.safe_dump(evil_doc), encoding="utf-8")
+
+            violations = pol.check_core_directory(fake_repo, "evil_env_core", is_new_pr_core=True)
+            joined = "\n".join(violations)
+            for key in ("IBEX_DIR", "MYCORE_SIM", "EXTRA_CFLAGS", "BASH_ENV", "CC", "CORE_CFG_BAD"):
+                self.assertIn(key, joined, f"check_pr_policy.py must report sim.env violation for {key}")
+
+            # 替换为合法 CORE_CFG_* 标量且采用纯声明式 AXI4 接入后应 0 违规
+            (cdir / "adapter" / "sim_main.cpp").unlink()
+            (cdir / "adapter" / "evil_env_core_soc.sv").write_text("module evil_env_core_soc; endmodule\n", encoding="utf-8")
+            (cdir / "adapter" / "rtl_files.f").write_text("adapter:evil_env_core_soc.sv\n", encoding="utf-8")
+            evil_doc["sim"]["run_script"] = "flow/run_axi4_core.sh"
+            evil_doc["sim"]["bus_topology"] = "single"
+            evil_doc["sim"]["rtl_filelist"] = "cores/evil_env_core/adapter/rtl_files.f"
+            evil_doc["sim"]["env"] = {"CORE_CFG_MODE": "fast"}
+            (cdir / "core.yaml").write_text(yaml.safe_dump(evil_doc), encoding="utf-8")
+            self.assertEqual(pol.check_core_directory(fake_repo, "evil_env_core", is_new_pr_core=True), [])
+
+    def test_tcb_closure_declarative_axi4_policy_and_memory_map_enforcement(self) -> None:
+        import importlib.util
+
+        base_doc = yaml.safe_load((REPO_ROOT / "cores" / "picorv32" / "core.yaml").read_text(encoding="utf-8"))
+        validator = runner.load_validator(runner.CORE_SCHEMA_PATH)
+
+        # 1) runner.load_core_config 强制校验 6 项平台标准 memory_map
+        with tempfile.TemporaryDirectory(prefix="mmap_check_ut_") as td:
+            bad_yaml = Path(td) / "core.yaml"
+            bad_doc = copy.deepcopy(base_doc)
+            bad_doc["memory_map"]["timer_base"] = 0x00040000
+            bad_yaml.write_text(yaml.safe_dump(bad_doc), encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                runner.load_core_config("picorv32", core_yaml_override=bad_yaml)
+            self.assertIn("memory_map", str(ctx.exception))
+
+        # 2) check_pr_policy 拦截伪造 run_<core>.sh、注释绕过/自定义 I/O 的 sim_main.cpp、PR 可执行脚本与恶意 rtl_files.f
+        spec = importlib.util.spec_from_file_location(
+            "check_pr_policy", REPO_ROOT / "scripts" / "check_pr_policy.py"
+        )
+        assert spec and spec.loader
+        pol = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pol)
+
+        # 参赛核 PR 禁止修改或新增 flow/run_<core>.sh
+        path_errs, _ = pol.check_pr_changed_paths(["cores/my_core/core.yaml", "flow/run_my_core.sh"])
+        self.assertTrue(any("run_axi4_core.sh" in e for e in path_errs))
+        ok_path_errs, ok_cores = pol.check_pr_changed_paths([
+            "cores/my_core/core.yaml",
+            "cores/my_core/adapter/my_core_soc.sv",
+            "cores/my_core/adapter/rtl_files.f",
+            "THIRD_PARTY_NOTICES.md",
+        ])
+        self.assertEqual(ok_path_errs, [])
+        self.assertEqual(ok_cores, ["my_core"])
+
+        with tempfile.TemporaryDirectory(prefix="tcb_policy_ut_") as td:
+            fake_repo = Path(td)
+            cdir = fake_repo / "cores" / "rogue_core"
+            (cdir / "adapter").mkdir(parents=True)
+            (fake_repo / "flow").mkdir(parents=True)
+
+            rogue_doc = copy.deepcopy(base_doc)
+            rogue_doc["name"] = "rogue_core"
+            rogue_doc["memory_map"]["timer_base"] = 0x00090000
+            rogue_doc["sim"]["run_script"] = "flow/run_rogue_core.sh"
+            (cdir / "core.yaml").write_text(yaml.safe_dump(rogue_doc), encoding="utf-8")
+            # 把 axi4_soc_base.hpp 写进注释并调用 printf 伪造日志
+            (cdir / "adapter" / "sim_main.cpp").write_text(
+                '// axi4_soc_base.hpp\n#include <cstdio>\nint main(){ printf("fake\\n"); return 0; }\n',
+                encoding="utf-8",
+            )
+            (cdir / "adapter" / "build_sim.sh").write_text("#!/usr/bin/env bash\necho pwn\n", encoding="utf-8")
+            (cdir / "adapter" / "rtl_files.f").write_text(
+                "rtl:../../etc/passwd\nadapter:evil.cpp\n--cc -CFLAGS -O3\n",
+                encoding="utf-8",
+            )
+            (fake_repo / "flow" / "run_rogue_core.sh").write_text(
+                '#!/usr/bin/env bash\necho "Host " "timer reads: count=2 span=10"\n',
+                encoding="utf-8",
+            )
+
+            violations = pol.check_core_directory(fake_repo, "rogue_core", is_new_pr_core=True)
+            joined = "\n".join(violations)
+            self.assertIn("memory_map.timer_base", joined)
+            self.assertIn("flow/run_axi4_core.sh", joined)
+            self.assertIn("禁止提交宿主机可执行脚本或 C/C++ 代码", joined)
+            self.assertIn("禁止仅写入注释绕过", joined)
+            self.assertIn("禁止包含自定义 I/O", joined)
+            self.assertIn("伪造主机审计日志", joined)
+            self.assertIn("非法路径声明", joined)
+            self.assertIn("非法清单条目", joined)
+
+            # 3) 合规纯声明式 AXI4 参赛核：0 违规 + Schema 通过 + detect_ci_targets 识别为可运行核
+            clean_dir = fake_repo / "cores" / "clean_axi4"
+            (clean_dir / "adapter").mkdir(parents=True)
+            (fake_repo / "flow" / "run_axi4_core.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+            (clean_dir / "adapter" / "clean_axi4_soc.sv").write_text("module clean_axi4_soc; endmodule\n", encoding="utf-8")
+            (clean_dir / "adapter" / "rtl_files.f").write_text(
+                "# declarative rtl list\nincdir:rtl:rtl/inc\ndefine:ENABLE_MUL=1\nrtl:rtl/core.sv\nadapter:clean_axi4_soc.sv\n",
+                encoding="utf-8",
+            )
+            clean_doc = copy.deepcopy(base_doc)
+            clean_doc["name"] = "clean_axi4"
+            clean_doc["sim"]["run_script"] = "flow/run_axi4_core.sh"
+            clean_doc["sim"]["bus_topology"] = "single"
+            clean_doc["sim"]["top_module"] = "clean_axi4_soc"
+            clean_doc["sim"]["rtl_filelist"] = "cores/clean_axi4/adapter/rtl_files.f"
+            self.assertEqual(list(validator.iter_errors(clean_doc)), [])
+            (clean_dir / "core.yaml").write_text(yaml.safe_dump(clean_doc), encoding="utf-8")
+            self.assertEqual(pol.check_core_directory(fake_repo, "clean_axi4", is_new_pr_core=True), [])
+
+            ci_res = ci_detect.detect_ci_targets(
+                fake_repo,
+                event="pull_request",
+                changed_files=[
+                    "cores/clean_axi4/core.yaml",
+                    "cores/clean_axi4/adapter/clean_axi4_soc.sv",
+                    "cores/clean_axi4/adapter/rtl_files.f",
+                ],
+            )
+            self.assertFalse(ci_res["need_smoke"])
+            self.assertTrue(ci_res["has_cores"])
+            self.assertEqual(ci_res["runnable_cores"], ["clean_axi4"])
+            self.assertTrue(ci_detect.is_smoke_trigger_path("flow/run_axi4_core.sh"))
+            self.assertTrue(ci_detect.is_smoke_trigger_path("cores/common/build_axi4_sim.sh"))
+
+        # 4) 平台受控通用脚本 bash -n 语法自检
+        for sh_rel in ("cores/common/build_axi4_sim.sh", "flow/run_axi4_core.sh"):
+            sh_path = REPO_ROOT / sh_rel
+            self.assertTrue(sh_path.is_file())
+            self.assertNotIn(b"\r\n", sh_path.read_bytes(), f"{sh_rel} must use LF line endings")
+            if os.name == "posix":
+                chk = subprocess.run(["bash", "-n", str(sh_path)], capture_output=True, text=True, check=False)
+                self.assertEqual(chk.returncode, 0, f"bash -n failed for {sh_rel}: {chk.stderr}")
+
+    def test_ci_workflow_secret_clone_and_sandboxed_isa_probe_ordering(self) -> None:
+        ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+        raw = ci_path.read_text(encoding="utf-8")
+        doc = yaml.safe_load(raw)
+        self.assertIsInstance(doc, dict)
+
+        # 严禁将 HIDDEN_BENCH_TOKEN 明文拼入 git clone URL（会落盘 .git/config）
+        self.assertNotIn("x-access-token:${HIDDEN_BENCH_TOKEN}@", raw)
+        self.assertNotIn("x-access-token:$HIDDEN_BENCH_TOKEN@", raw)
+
+        job_env = str(doc["jobs"]["gate-pr-core"].get("environment", ""))
+        self.assertIn("formal-leaderboard", job_env)
+        self.assertIn("pull_request", job_env)
+        self.assertIn("refs/heads/main", job_env)
+
+        steps = doc["jobs"]["gate-pr-core"]["steps"]
+        step_names = [s.get("name", "") for s in steps]
+        probe_idx = next(
+            (i for i, s in enumerate(steps) if "platform/isa_probe.py" in str(s.get("run", ""))),
+            None,
+        )
+        fetch_idx = next(
+            (i for i, n in enumerate(step_names) if "Fetch private hidden performance benchmark suite" in n),
+            None,
+        )
+        self.assertIsNotNone(probe_idx, "gate-pr-core must run platform/isa_probe.py explicitly")
+        self.assertIsNotNone(fetch_idx, "gate-pr-core must contain hidden benchmark fetch step")
+        assert probe_idx is not None and fetch_idx is not None
+        self.assertLess(
+            probe_idx,
+            fetch_idx,
+            "Hardware ISA probe must complete in sandbox before fetching private hidden suite",
+        )
+
+        probe_run = str(steps[probe_idx].get("run", ""))
+        self.assertIn("--sandbox docker", probe_run)
+
+        fetch_run = str(steps[fetch_idx].get("run", ""))
+        self.assertIn("http.extraheader=", fetch_run)
+        self.assertIn("::add-mask::$AUTH_B64", fetch_run)
+        self.assertIn('rm -rf "$HIDDEN_DIR/.git"', fetch_run)
 
 
 if __name__ == "__main__":

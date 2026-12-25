@@ -31,7 +31,7 @@
     "microarch": {
       "type": "object",
       "additionalProperties": false,
-      "description": "微架构关键特征（用于横向对比报告与论文实验表格）",
+      "description": "微架构关键特征（用于横向对比报告与评测展示）",
       "properties": {
         "architecture": { "type": "string", "minLength": 1 },
         "language": { "enum": ["SystemVerilog", "Verilog", "Chisel", "VHDL"] },
@@ -140,9 +140,23 @@
       "description": "仿真后端与调度接口",
       "properties": {
         "backend": { "enum": ["verilator", "iverilog", "vcs", "qemu"] },
-        "run_script": { "type": "string", "minLength": 1, "description": "相对仓库根目录的构建+仿真脚本路径" },
+        "run_script": { "type": "string", "minLength": 1, "description": "相对仓库根目录的构建+仿真脚本路径（统一 AXI4 参评核使用平台受控的 flow/run_axi4_core.sh）" },
         "log_file": { "type": "string", "minLength": 1, "description": "run/ 子目录下输出的串口日志文件名" },
         "timeout_regex": { "type": "string", "minLength": 1, "description": "用于从 sim_stdout.txt 识别周期上限超时的正则" },
+        "bus_topology": {
+          "enum": ["single", "dual"],
+          "description": "可选：平台统一 AXI4 驱动拓扑（single=单口 m_axi_*，dual=哈佛双口 i_axi_* + d_axi_*，由 cores/common/build_axi4_sim.sh 使用）"
+        },
+        "top_module": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "可选：Verilator 顶层模块名（省略时默认 <core>_soc）"
+        },
+        "rtl_filelist": {
+          "type": "string",
+          "pattern": "^cores/[a-z0-9][a-z0-9_]*/adapter/rtl_files\\.f$",
+          "description": "可选：纯声明式 RTL 清单路径（供平台 cores/common/build_axi4_sim.sh 零脚本构建）"
+        },
         "cycle_scale": {
           "type": "number",
           "minimum": 1,
@@ -151,8 +165,15 @@
         },
         "env": {
           "type": "object",
-          "additionalProperties": { "type": "string" },
-          "description": "可选：调用 run_script 时注入的默认环境变量"
+          "maxProperties": 8,
+          "propertyNames": {
+            "pattern": "^CORE_CFG_[A-Z0-9_]{1,48}$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^(?:[A-Za-z0-9_]+(?:[.=][A-Za-z0-9_]+)*)?$"
+          },
+          "description": "可选：受控核配置标量环境变量（仅允许 CORE_CFG_* 白名单键与安全标量值，严禁注入系统变量、编译覆盖参数或路径/*_SIM）"
         }
       }
     },

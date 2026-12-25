@@ -56,6 +56,7 @@ from sandbox import (  # noqa: E402
     resolve_effective_docker_bin,
     run_test_in_docker_sandbox,
     sandbox_temp_base_dir,
+    validate_core_env,
     verify_sandbox_ready,
 )
 
@@ -367,6 +368,19 @@ class SuiteConfig:
 VIS_PUBLIC = "public"
 VIS_HIDDEN = "hidden"
 
+STANDARD_MEMORY_MAP = {
+    "ram_base": 0x00100000,
+    "ram_size": 0x00100000,
+    "entry": 0x00100080,
+    "uart_out": 0x00020000,
+    "halt_addr": 0x00020008,
+    "timer_base": 0x00030000,
+}
+
+HIDDEN_ALIAS_RE = re.compile(r"^hidden_(?:perf|func)_\d{2,}$")
+SCORE_DECIMAL_RE = re.compile(r"^\d+(?:\.\d{1,6})?$")
+SCORE_MAX_VALUE = 1_000_000.0
+
 TIER_SHORTENED = "shortened_sim"
 TIER_FORMAL = "formal_hardware"
 TIER_MIXED = "mixed"
@@ -376,6 +390,62 @@ TIER_LABELS_ZH = {
     TIER_FORMAL: "🏁 正式硬件全量 (formal_hardware)",
     TIER_MIXED: "⚠️ 混合档位 (mixed · 含缩短仿真与正式硬件，禁止直接混比)",
 }
+
+
+def validate_score_value(raw: str | float | int | None) -> str | None:
+    """严格校验基准上报得分（如 CoreMark/MHz）：仅接受有限非负十进制数且限制精度，防侧信道编码与异常值注入。"""
+    if raw is None or isinstance(raw, bool):
+        return None
+    s = str(raw).strip()
+    if not s or not SCORE_DECIMAL_RE.match(s):
+        return None
+    try:
+        val = float(s)
+    except ValueError:
+        return None
+    if not math.isfinite(val) or val < 0.0 or val > SCORE_MAX_VALUE:
+        return None
+    norm = f"{val:.4f}".rstrip("0").rstrip(".")
+    return norm or "0"
+
+
+def build_hidden_alias_map(items: list[tuple[str, str, str]]) -> dict[str, str]:
+    """为所有 visibility == 'hidden' 的测试项分配确定性、幂等的盲测代号（hidden_perf_01 / hidden_func_01）。"""
+    perf_real: set[str] = set()
+    func_real: set[str] = set()
+    alias_map: dict[str, str] = {}
+    used_perf: set[str] = set()
+    used_func: set[str] = set()
+    for name, suite, vis in items:
+        if vis != VIS_HIDDEN:
+            continue
+        if HIDDEN_ALIAS_RE.match(name):
+            alias_map[name] = name
+            if name.startswith("hidden_perf_"):
+                used_perf.add(name)
+            else:
+                used_func.add(name)
+        elif suite in PERF_SUITES:
+            perf_real.add(name)
+        else:
+            func_real.add(name)
+    idx_p = 1
+    for real_name in sorted(perf_real):
+        while f"hidden_perf_{idx_p:02d}" in used_perf:
+            idx_p += 1
+        alias = f"hidden_perf_{idx_p:02d}"
+        alias_map[real_name] = alias
+        used_perf.add(alias)
+        idx_p += 1
+    idx_f = 1
+    for real_name in sorted(func_real):
+        while f"hidden_func_{idx_f:02d}" in used_func:
+            idx_f += 1
+        alias = f"hidden_func_{idx_f:02d}"
+        alias_map[real_name] = alias
+        used_func.add(alias)
+        idx_f += 1
+    return alias_map
 
 
 def sanitize_hidden_reason(status: str, raw_reason: str) -> str:
@@ -399,14 +469,15 @@ def sanitize_hidden_reason(status: str, raw_reason: str) -> str:
     return "hidden test error (details redacted)"
 
 
-def sanitize_result_for_output(r: TestResult) -> TestResult:
-    """输出前二次兜底脱敏：确保任何 visibility=hidden 的结果绝不外泄路径或原始失败细节。"""
+def sanitize_result_for_output(r: TestResult, alias_name: str | None = None) -> TestResult:
+    """输出前二次兜底脱敏：确保任何 visibility=hidden 的结果绝不外泄真实题名、路径、原始失败细节或 score 侧信道。"""
     if r.visibility != VIS_HIDDEN:
         return r
+    eff_name = alias_name if alias_name else r.name
     return TestResult(
-        name=r.name,
+        name=eff_name,
         suite=r.suite,
-        rel_dir=f"<hidden>/{r.name}",
+        rel_dir=f"<hidden>/{eff_name}",
         status=r.status,
         reason=sanitize_hidden_reason(r.status, r.reason),
         cycles=r.cycles,
@@ -416,7 +487,7 @@ def sanitize_result_for_output(r: TestResult) -> TestResult:
         text_bytes=r.text_bytes,
         data_bytes=r.data_bytes,
         bss_bytes=r.bss_bytes,
-        score=r.score,
+        score=None,
         wall_s=r.wall_s,
         bus_wait_cycles=r.bus_wait_cycles,
         stall_cycles=r.stall_cycles,
@@ -424,6 +495,32 @@ def sanitize_result_for_output(r: TestResult) -> TestResult:
         visibility=VIS_HIDDEN,
         benchmark_tier=r.benchmark_tier,
     )
+
+
+def sanitize_results_for_output(
+    results: list[TestResult],
+    alias_map: dict[str, str] | None = None,
+) -> list[TestResult]:
+    """批量对结果集执行严格盲测匿名化与脱敏。"""
+    eff_map = (
+        alias_map
+        if alias_map is not None
+        else build_hidden_alias_map([(r.name, r.suite, r.visibility) for r in results])
+    )
+    return [
+        sanitize_result_for_output(r, alias_name=eff_map.get(r.name))
+        for r in results
+    ]
+
+
+def _sanitize_gate_info(gate_info: dict | None, alias_map: dict[str, str]) -> dict | None:
+    if gate_info is None:
+        return None
+    out = dict(gate_info)
+    for k in ("failed_func_tests", "skipped_perf_tests"):
+        if isinstance(out.get(k), list):
+            out[k] = [alias_map.get(str(x), str(x)) for x in out[k]]
+    return out
 
 
 @dataclass
@@ -655,6 +752,18 @@ def load_core_config(
     run_script = (REPO_ROOT / sim["run_script"]).resolve()
     if not run_script.is_file():
         raise FileNotFoundError(f"core.yaml 声明的仿真脚本不存在: {run_script}")
+    mmap_doc = dict(doc.get("memory_map", {}))
+    bad_mmap = [
+        f"{k}=0x{mmap_doc.get(k):08x} (期望 0x{exp:08x})"
+        if isinstance(mmap_doc.get(k), int)
+        else f"{k}={mmap_doc.get(k)!r} (期望 0x{exp:08x})"
+        for k, exp in STANDARD_MEMORY_MAP.items()
+        if mmap_doc.get(k) != exp
+    ]
+    if bad_mmap:
+        raise ValueError(
+            f"core.yaml memory_map 偏离平台统一标准地址映射 ({yaml_path}): " + "; ".join(bad_mmap)
+        )
     metrics_cfg = doc.get("metrics_support") or {}
     microarch_cfg = doc.get("microarch") or {}
 
@@ -967,7 +1076,7 @@ def parse_log_metrics(
         if metrics.get("score_regex"):
             m = re.search(metrics["score_regex"], text, flags)
             if m:
-                score = m.group(1)
+                score = validate_score_value(m.group(1))
 
     chk = doc["check"]
     mode = chk.get("mode", "uart_regex")
@@ -1078,15 +1187,22 @@ def run_one(
             use_docker_sandbox = sandbox_cfg is not None and sandbox_cfg.mode == "docker"
             if os.name == "nt" and not use_docker_sandbox:
                 return _make_res(ST_FAIL_SIM, "请在 WSL/Linux 环境执行仿真（或使用 --sandbox docker / --no-run 复用已有日志）")
+            try:
+                safe_core_env = validate_core_env(core_cfg.env)
+            except ValueError as exc:
+                wall = round(time.monotonic() - t0, 2)
+                return _make_res(ST_FAIL_SIM, str(exc)[:140], wall_s=wall)
             env = os.environ.copy()
             for stale_key in (
                 "LOAD_DATA", "DUMP_MEM", "EXTRA_CFLAGS", "CM_ITERS", "EMBENCH_GSF",
                 "WAVE", "WAVE_FILE", "MEM_LATENCY", "MEM_STALL_SEED", "MEM_STALL_MAX",
             ):
                 env.pop(stale_key, None)
-            for ek, ev in core_cfg.env.items():
-                env[ek] = os.path.expanduser(os.path.expandvars(ev))
+            for ek, ev in safe_core_env.items():
+                env[ek] = ev
             env["OUT_ROOT"] = str(work_out_root)
+            env["CORE_NAME"] = core_cfg.name
+            env["CORE_LOG_FILE"] = core_cfg.log_file
             env["ARCH"] = resolve_effective_march(doc["isa"]["march"], core_cfg)
             # 仅在性能极限榜 (--board extreme --opt-override) 下允许覆盖 C 程序编译优化级别；汇编单测保持原配置
             eff_opt = doc["build"]["opt"]
@@ -1291,7 +1407,7 @@ def run_one(
             )
             if timer_err:
                 status = ST_FAIL_SIM
-                reason = redact_hidden_reason(status, timer_err) if is_hidden else timer_err
+                reason = sanitize_hidden_reason(status, timer_err) if is_hidden else timer_err
                 cycles = None
                 score = None
         cpi = round(cycles / instret, 3) if (cycles is not None and instret and instret > 0) else None
@@ -1372,6 +1488,9 @@ def format_markdown_table(
     rerun_summary: dict | None = None,
     sandbox_cfg: SandboxConfig | None = None,
 ) -> str:
+    alias_map = build_hidden_alias_map([(r.name, r.suite, r.visibility) for r in results])
+    results = sanitize_results_for_output(results, alias_map=alias_map)
+    gate_info = _sanitize_gate_info(gate_info, alias_map)
     counts = {st: 0 for st in ALL_STATES}
     gated_cnt = 0
     for r in results:
@@ -1457,7 +1576,9 @@ def print_terminal_summary(
     total_wall_s: float,
     gate_info: dict | None = None,
 ) -> None:
-    results = [sanitize_result_for_output(r) for r in results]
+    alias_map = build_hidden_alias_map([(r.name, r.suite, r.visibility) for r in results])
+    results = sanitize_results_for_output(results, alias_map=alias_map)
+    gate_info = _sanitize_gate_info(gate_info, alias_map)
     isa_str = ",".join(sorted(core_cfg.isa_extensions))
     cert = evaluate_certification(results, gate_info=gate_info)
     print(
@@ -1506,7 +1627,9 @@ def write_outputs(
     rerun_summary: dict | None = None,
     sandbox_cfg: SandboxConfig | None = None,
 ) -> None:
-    results = [sanitize_result_for_output(r) for r in results]
+    alias_map = build_hidden_alias_map([(r.name, r.suite, r.visibility) for r in results])
+    results = sanitize_results_for_output(results, alias_map=alias_map)
+    gate_info = _sanitize_gate_info(gate_info, alias_map)
     counts = {st: sum(1 for r in results if r.status == st) for st in ALL_STATES}
     gated_cnt = sum(1 for r in results if r.status == ST_SKIP_GATED)
     if gated_cnt:
@@ -1755,6 +1878,12 @@ def build_comparison_report(
     gate_infos: list[dict] | None = None,
     sandbox_cfg: SandboxConfig | None = None,
 ) -> tuple[str, dict]:
+    shared_alias_map = build_hidden_alias_map(
+        [(r.name, r.suite, r.visibility) for res in all_res for r in res]
+    )
+    all_res = [sanitize_results_for_output(res, alias_map=shared_alias_map) for res in all_res]
+    if gate_infos is not None:
+        gate_infos = [_sanitize_gate_info(g, shared_alias_map) for g in gate_infos]
     base_cfg = cfgs[0]
     maps = [{r.name: r for r in res} for res in all_res]
     order = [r.name for r in all_res[0]]
@@ -3369,7 +3498,11 @@ def main() -> int:
                 sys.path.insert(0, str(Path(__file__).resolve().parent))
             from isa_probe import print_probe_report, run_hardware_isa_probe  # noqa: PLC0415
 
-            rep = run_hardware_isa_probe(core_cfg, jobs=args.jobs)
+            try:
+                rep = run_hardware_isa_probe(core_cfg, jobs=args.jobs, sandbox_cfg=sandbox_cfg)
+            except (FileNotFoundError, ValueError) as exc:
+                print(f"[ERROR] 硬件 ISA 自动探针执行失败 ({core_cfg.name}): {exc}", file=sys.stderr)
+                return 1
             print_probe_report(rep)
             if rep["status"] == "FAIL_MISMATCH":
                 print("[ERROR] 硬件 ISA 自动探针发现 core.yaml 存在虚报扩展/特权级，终止重跑！", file=sys.stderr)
@@ -3576,7 +3709,11 @@ def main() -> int:
                         sys.path.insert(0, str(Path(__file__).resolve().parent))
                     from isa_probe import print_probe_report, run_hardware_isa_probe  # noqa: PLC0415
 
-                    rep = run_hardware_isa_probe(core_cfg, jobs=args.jobs)
+                    try:
+                        rep = run_hardware_isa_probe(core_cfg, jobs=args.jobs, sandbox_cfg=sandbox_cfg)
+                    except (FileNotFoundError, ValueError) as exc:
+                        print(f"[ERROR] 硬件 ISA 自动探针执行失败 ({core_cfg.name}): {exc}", file=sys.stderr)
+                        return 1
                     print_probe_report(rep)
                     if rep["status"] == "FAIL_MISMATCH":
                         print("[ERROR] 硬件 ISA 自动探针发现 core.yaml 存在虚报扩展/特权级，终止评测！", file=sys.stderr)
@@ -3609,7 +3746,11 @@ def main() -> int:
 
             probe_failed = False
             for cfg in cfgs:
-                rep = run_hardware_isa_probe(cfg, jobs=args.jobs)
+                try:
+                    rep = run_hardware_isa_probe(cfg, jobs=args.jobs, sandbox_cfg=sandbox_cfg)
+                except (FileNotFoundError, ValueError) as exc:
+                    print(f"[ERROR] 硬件 ISA 自动探针执行失败 ({cfg.name}): {exc}", file=sys.stderr)
+                    return 1
                 print_probe_report(rep)
                 if rep["status"] == "FAIL_MISMATCH":
                     probe_failed = True
@@ -3726,7 +3867,11 @@ def main() -> int:
             sys.path.insert(0, str(Path(__file__).resolve().parent))
         from isa_probe import print_probe_report, run_hardware_isa_probe  # noqa: PLC0415
 
-        rep = run_hardware_isa_probe(core_cfg, jobs=args.jobs)
+        try:
+            rep = run_hardware_isa_probe(core_cfg, jobs=args.jobs, sandbox_cfg=sandbox_cfg)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[ERROR] 硬件 ISA 自动探针执行失败 ({core_cfg.name}): {exc}", file=sys.stderr)
+            return 1
         print_probe_report(rep)
         if rep["status"] == "FAIL_MISMATCH":
             print("[ERROR] 硬件 ISA 自动探针发现 core.yaml 存在虚报扩展/特权级，终止评测！", file=sys.stderr)
