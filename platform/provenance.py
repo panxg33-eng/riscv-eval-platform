@@ -83,6 +83,14 @@ def safe_rel(path: Path, base: Path = REPO_ROOT) -> str:
         return str(path)
 
 
+def sanitize_provenance_path(path: Path, base: Path = REPO_ROOT) -> str:
+    """将写入 provenance.json 的路径脱敏：仓内保留相对 POSIX 路径，仓外仅保留 <external>/<basename>。"""
+    try:
+        return path.resolve().relative_to(base.resolve()).as_posix()
+    except ValueError:
+        return f"<external>/{path.name}"
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -564,7 +572,7 @@ def generate_provenance(
     adapter_dir = core_dir / "adapter"
     if adapter_dir.is_dir():
         adapter_info = compute_tree_sha256(adapter_dir)
-        adapter_dir_rel: str | None = safe_rel(adapter_dir)
+        adapter_dir_rel: str | None = sanitize_provenance_path(adapter_dir)
         adapter_tree_sha: str | None = adapter_info["tree_sha256"]
         adapter_file_cnt = adapter_info["file_count"]
     else:
@@ -573,7 +581,7 @@ def generate_provenance(
         fallback_adapter = REPO_ROOT / "cores" / base_core / "adapter"
         if fallback_adapter.is_dir():
             adapter_info = compute_tree_sha256(fallback_adapter)
-            adapter_dir_rel = safe_rel(fallback_adapter)
+            adapter_dir_rel = sanitize_provenance_path(fallback_adapter)
             adapter_tree_sha = adapter_info["tree_sha256"]
             adapter_file_cnt = adapter_info["file_count"]
         else:
@@ -598,7 +606,7 @@ def generate_provenance(
     sim_block: dict[str, Any] = {
         "backend": str(core_doc["sim"]["backend"]),
         "binary_name": eff_sim_bin.name if (eff_sim_bin and eff_sim_bin.is_file()) else None,
-        "binary_path": str(eff_sim_bin) if (eff_sim_bin and eff_sim_bin.is_file()) else None,
+        "binary_path": sanitize_provenance_path(eff_sim_bin) if (eff_sim_bin and eff_sim_bin.is_file()) else None,
         "binary_sha256": sha256_file(eff_sim_bin) if (eff_sim_bin and eff_sim_bin.is_file()) else None,
         "binary_size_bytes": eff_sim_bin.stat().st_size if (eff_sim_bin and eff_sim_bin.is_file()) else None,
         "toolchain": collect_toolchain_versions(),
@@ -626,9 +634,9 @@ def generate_provenance(
     elf_count, elf_manifest_sha, elf_hashes = compute_elf_manifest(eff_build_dir, only_tests=scoped_tests)
 
     artifacts_block: dict[str, Any] = {
-        "results_json_path": safe_rel(eff_results) if eff_results.is_file() else None,
+        "results_json_path": sanitize_provenance_path(eff_results) if eff_results.is_file() else None,
         "results_json_sha256": sha256_file(eff_results) if eff_results.is_file() else None,
-        "isa_probe_json_path": safe_rel(eff_probe) if eff_probe.is_file() else None,
+        "isa_probe_json_path": sanitize_provenance_path(eff_probe) if eff_probe.is_file() else None,
         "isa_probe_json_sha256": sha256_file(eff_probe) if eff_probe.is_file() else None,
         "elf_count": elf_count,
         "elf_manifest_sha256": elf_manifest_sha,
@@ -676,7 +684,7 @@ def generate_provenance(
         "core": {
             "name": core_name,
             "display_name": str(core_doc.get("display_name") or core_name),
-            "core_yaml_path": safe_rel(yaml_path),
+            "core_yaml_path": sanitize_provenance_path(yaml_path),
             "core_yaml_sha256": sha256_file(yaml_path),
             "bus_protocol": str((core_doc.get("microarch") or {}).get("bus_protocol") or ""),
             "isa_profile": isa_profile,
@@ -695,7 +703,7 @@ def generate_provenance(
             "total_bytes": rtl_hash_info["total_bytes"],
         },
         "adapter": {
-            "core_dir_path": safe_rel(core_dir),
+            "core_dir_path": sanitize_provenance_path(core_dir),
             "core_dir_sha256": core_dir_info["tree_sha256"],
             "adapter_dir_path": adapter_dir_rel,
             "adapter_tree_sha256": adapter_tree_sha,
@@ -736,6 +744,7 @@ def verify_provenance(
     check_artifacts: bool = False,
     build_dir: Path | None = None,
     require_snapshot: bool = False,
+    sim_bin: Path | None = None,
 ) -> tuple[bool, list[dict[str, Any]]]:
     """全链路验真 provenance.json（自校验摘要 + Schema + 快照还原比对 + RTL 树比对 + 工作区与产物校验）。"""
     checks: list[dict[str, Any]] = []
@@ -799,7 +808,7 @@ def verify_provenance(
                 else f"core.yaml 内容已变更: {ws_yaml_sha[:12]}... != {doc['core']['core_yaml_sha256'][:12]}...",
             )
             ad_rel = doc["adapter"].get("adapter_dir_path")
-            if ad_rel and doc["adapter"].get("adapter_tree_sha256"):
+            if ad_rel and not str(ad_rel).startswith("<external>/") and doc["adapter"].get("adapter_tree_sha256"):
                 ad_dir = (REPO_ROOT / ad_rel).resolve()
                 ws_ad_sha = compute_tree_sha256(ad_dir)["tree_sha256"] if ad_dir.is_dir() else ""
                 _add(
@@ -905,8 +914,9 @@ def verify_provenance(
             )
         if art.get("isa_probe_json_sha256"):
             ppath = eff_bdir / "isa_probe.json"
-            if not ppath.is_file() and art.get("isa_probe_json_path"):
-                rec_p = Path(art["isa_probe_json_path"])
+            rec_probe = art.get("isa_probe_json_path")
+            if not ppath.is_file() and isinstance(rec_probe, str) and rec_probe and not rec_probe.startswith("<external>/"):
+                rec_p = Path(rec_probe)
                 cand_p = rec_p if rec_p.is_absolute() else (REPO_ROOT / rec_p)
                 if cand_p.is_file():
                     ppath = cand_p
@@ -919,9 +929,26 @@ def verify_provenance(
                 else f"isa_probe.json 缺失或已变更 ({ppath})",
             )
         sim_meta = doc["simulator"]
-        if sim_meta.get("binary_sha256") and sim_meta.get("binary_path"):
-            spath = Path(sim_meta["binary_path"])
-            if spath.is_file():
+        if sim_meta.get("binary_sha256"):
+            spath: Path | None = None
+            if sim_bin is not None:
+                spath = sim_bin.resolve()
+            else:
+                rec_bp = sim_meta.get("binary_path")
+                if isinstance(rec_bp, str) and rec_bp and not rec_bp.startswith("<external>/"):
+                    cand = Path(rec_bp)
+                    spath = cand if cand.is_absolute() else (REPO_ROOT / cand).resolve()
+                elif sim_meta.get("binary_name"):
+                    # 对脱敏的 <external>/<binary_name>：仅当显式环境变量指定 *_SIM 时自动关联核验（或由 --sim-bin 显式传入）
+                    base_key = "IBEX" if core_name.startswith("ibex") else core_name.upper()
+                    for env_key in (f"{core_name.upper()}_SIM", f"{base_key}_SIM"):
+                        env_val = os.environ.get(env_key, "").strip()
+                        if env_val:
+                            cand = Path(os.path.expanduser(env_val)).resolve()
+                            if cand.is_file() and cand.name == sim_meta["binary_name"]:
+                                spath = cand
+                                break
+            if spath is not None and spath.is_file():
                 s_sha = sha256_file(spath)
                 _add(
                     "sim_binary_sha256",
@@ -1148,6 +1175,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         check_artifacts=args.check_artifacts,
         build_dir=args.build_dir.resolve() if args.build_dir else None,
         require_snapshot=args.require_snapshot,
+        sim_bin=args.sim_bin.resolve() if args.sim_bin else None,
     )
     for item in checks:
         print(f"  [{item['status']}] {item['check']}: {item['detail']}")
@@ -1219,6 +1247,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("provenance", type=Path, help="待验真的 provenance.json 路径")
     p_ver.add_argument("--snapshot", type=Path, default=None, help="可选：只读源码快照 .tar.gz 路径（省略时自动在同目录探测）")
     p_ver.add_argument("--rtl-dir", type=Path, default=None, help="可选：待比对的上游 RTL 目录")
+    p_ver.add_argument("--sim-bin", type=Path, default=None, help="可选：配合 --check-artifacts 指定仓外仿真器二进制路径")
     p_ver.add_argument("--build-dir", type=Path, default=None, help="可选：配合 --check-artifacts 指定产物目录")
     p_ver.add_argument("--check-workspace", action="store_true", help="同时比对当前仓库 core.yaml / adapter / run_script 指纹")
     p_ver.add_argument("--check-artifacts", action="store_true", help="同时比对 results.json / isa_probe.json / 仿真器 / 全部 ELF 指纹")

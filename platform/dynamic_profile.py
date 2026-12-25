@@ -25,7 +25,7 @@
   python3 platform/dynamic_profile.py analyze --dis build/picorv32/m_edge/m_edge.dis --pc-hist build/picorv32/m_edge/run/pc_hist.txt
   python3 platform/dynamic_profile.py analyze --ibex-trace build/ibex/m_edge/run/trace_core_00000000.log
   python3 platform/dynamic_profile.py collect --core picorv32 --suite-file smoke --json build/dynamic_profile.json --markdown docs/dynamic-profile.md
-  python3 platform/dynamic_profile.py collect --core picorv32 --suite-file full --extra-bench-dir ../_hidden_bench --json build/dynamic_profile.json --markdown docs/dynamic-profile.md
+  python3 platform/dynamic_profile.py collect --core picorv32 --suite-file full --extra-bench-dir <hidden_bench_dir> --json build/dynamic_profile.json --markdown docs/dynamic-profile.md
 """
 
 from __future__ import annotations

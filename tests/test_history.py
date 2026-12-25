@@ -309,7 +309,7 @@ class TestHistorySchema(unittest.TestCase):
         self.validator = Draft202012Validator(self.schema)
 
     def test_compare_and_single_snapshots_conform_to_schema(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="w64_schema_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="history_ut_schema_") as tmp:
             tdir = Path(tmp)
             cmp_path = tdir / "compare.json"
             cmp_path.write_text(
@@ -347,7 +347,7 @@ class TestHistorySchema(unittest.TestCase):
             self.assertEqual(single_rec["cores"][0]["coremark_o2"], 0.625)
 
     def test_schema_rejects_invalid_and_forbidden_fields(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="w64_schema_neg_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="history_ut_schema_neg_") as tmp:
             p = Path(tmp) / "results.json"
             p.write_text(json.dumps(_make_single_json()), encoding="utf-8")
             valid_rec = history.build_snapshot_record(p, recorded_at="2026-12-24T12:00:00Z", commit_override=COMMIT_A)
@@ -393,7 +393,7 @@ class TestHistorySchema(unittest.TestCase):
 
 class TestHistoryAntiCheatRedaction(unittest.TestCase):
     def test_hidden_secrets_never_enter_jsonl_diff_or_payload(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="w64_redact_secret_dir_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="history_ut_redact_secret_dir_") as tmp:
             tdir = Path(tmp)
             hist_path = tdir / "leaderboard_history.jsonl"
 
@@ -408,7 +408,7 @@ class TestHistoryAntiCheatRedaction(unittest.TestCase):
                 require_jsonschema=True,
             )
             self.assertTrue(app1)
-            # 仓外输入路径仅存 basename，不得泄漏 w64_redact_secret_dir_
+            # 仓外输入路径仅存 basename，不得泄漏 history_ut_redact_secret_dir_
             self.assertEqual(rec1["source_file"], "single_hidden.json")
 
             # 2) 多核对比输入：包含隐藏测试失败及双维公开/隐藏分
@@ -457,7 +457,7 @@ class TestHistoryAntiCheatRedaction(unittest.TestCase):
                 "private/secret_repo",
                 "golden.dat",
                 "TOP_SECRET_DO_NOT_PERSIST",
-                "w64_redact_secret_dir_",
+                "history_ut_redact_secret_dir_",
             ):
                 self.assertNotIn(forbidden, all_serialized)
 
@@ -487,7 +487,7 @@ class TestHistoryHashChainAndVerify(unittest.TestCase):
         return hist, recs
 
     def test_valid_chain_and_all_tamper_vectors_caught(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="w64_chain_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="history_ut_chain_") as tmp:
             tdir = Path(tmp)
             hist, recs = self._build_three_snapshot_ledger(tdir)
 
@@ -546,7 +546,7 @@ class TestHistoryHashChainAndVerify(unittest.TestCase):
                 history.record_snapshot(inp_new, tampered1, recorded_at="2026-12-24T13:00:00Z", commit_override=COMMIT_C)
 
     def test_dedup_skip_if_unchanged_and_timestamp_strictness(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="w64_dedup_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="history_ut_dedup_") as tmp:
             tdir = Path(tmp)
             hist = tdir / "leaderboard_history.jsonl"
             inp = tdir / "cmp.json"
@@ -591,7 +591,7 @@ class TestHistoryHashChainAndVerify(unittest.TestCase):
 
 class TestHistoryTrendsAndSelectors(unittest.TestCase):
     def test_trend_extraction_and_selector_resolution(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="w64_trend_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="history_ut_trend_") as tmp:
             tdir = Path(tmp)
             hist = tdir / "leaderboard_history.jsonl"
 
@@ -635,7 +635,7 @@ class TestHistoryTrendsAndSelectors(unittest.TestCase):
 
 class TestHistoryRegressionDiff(unittest.TestCase):
     def test_regression_fix_perf_threshold_mixed_and_comparability(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="w64_diff_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="history_ut_diff_") as tmp:
             tdir = Path(tmp)
             f1 = tdir / "v1.json"
             f2 = tdir / "v2.json"
@@ -707,7 +707,7 @@ class TestHistoryRegressionDiff(unittest.TestCase):
 
 class TestHistoryPayloadAndCLI(unittest.TestCase):
     def test_frontend_payload_and_cli_roundtrip(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="w64_cli_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="history_ut_cli_") as tmp:
             tdir = Path(tmp)
             hist = tdir / "history" / "leaderboard_history.jsonl"
             f1 = tdir / "c1.json"
@@ -784,7 +784,7 @@ class TestHistoryPayloadAndCLI(unittest.TestCase):
             self.assertEqual(len(compact["available_metrics"]), len(history.TREND_METRICS))
 
     def test_report_history_tab_from_history_and_pages_site_builder(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="w64_pages_ut_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="history_ut_pages_ut_") as tmp:
             tdir = Path(tmp)
             hist = tdir / "leaderboard_history.jsonl"
             c1 = tdir / "c1.json"

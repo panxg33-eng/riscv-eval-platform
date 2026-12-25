@@ -31,7 +31,7 @@
     "microarch": {
       "type": "object",
       "additionalProperties": false,
-      "description": "微架构关键特征（用于横向对比报告与论文实验表格）",
+      "description": "微架构关键特征（用于横向对比报告与评测展示）",
       "properties": {
         "architecture": { "type": "string", "minLength": 1 },
         "language": { "enum": ["SystemVerilog", "Verilog", "Chisel", "VHDL"] },

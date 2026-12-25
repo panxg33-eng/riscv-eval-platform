@@ -471,7 +471,9 @@ class TestSceneAProvenance(unittest.TestCase):
             td_p = Path(td)
             rtl_dir = td_p / "upstream_rtl"
             commit = self._init_temp_git_rtl(rtl_dir)
-            core_yaml = self._write_temp_core_yaml(td_p / "core.yaml", commit)
+            core_yaml_dir = td_p / "picorv32"
+            core_yaml_dir.mkdir()
+            core_yaml = self._write_temp_core_yaml(core_yaml_dir / "core.yaml", commit)
 
             sim_bin = td_p / "Vpicorv32_soc"
             sim_bin.write_bytes(b"\x7fELFmock-sim-binary")
@@ -539,6 +541,7 @@ class TestSceneAProvenance(unittest.TestCase):
                 check_artifacts=True,
                 build_dir=bdir,
                 require_snapshot=True,
+                sim_bin=sim_bin,
             )
             self.assertTrue(ok, f"Verification failed: {checks}")
 
@@ -635,7 +638,9 @@ class TestSceneAProvenance(unittest.TestCase):
             td_p = Path(td)
             rtl_dir = td_p / "upstream_rtl"
             commit = self._init_temp_git_rtl(rtl_dir)
-            core_yaml = self._write_temp_core_yaml(td_p / "core.yaml", commit)
+            core_yaml_dir = td_p / "picorv32"
+            core_yaml_dir.mkdir()
+            core_yaml = self._write_temp_core_yaml(core_yaml_dir / "core.yaml", commit)
             snap_dir = td_p / "snaps"
             doc, prov_path = provenance.generate_provenance(
                 core_name="picorv32",
@@ -670,6 +675,73 @@ class TestSceneAProvenance(unittest.TestCase):
                 tf.add(payload_file, arcname="../escape.txt")
             with self.assertRaises(ValueError):
                 provenance.safe_extract_snapshot(evil_tar, td_p / "safe_dest")
+
+    def test_provenance_redacts_host_absolute_paths_and_verifies_external_binary(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="prov_redact_host_") as td:
+            td_p = Path(td).resolve()
+            rtl_dir = td_p / "upstream_rtl"
+            commit = self._init_temp_git_rtl(rtl_dir)
+            core_yaml_dir = td_p / "picorv32"
+            core_yaml_dir.mkdir()
+            core_yaml = self._write_temp_core_yaml(core_yaml_dir / "core.yaml", commit)
+
+            sim_bin = td_p / "Vpicorv32_soc"
+            sim_bin.write_bytes(b"\x7fELF-local-sim-binary")
+            bdir = td_p / "local_build"
+            bdir.mkdir()
+            (bdir / "results.json").write_text(json.dumps({"results": []}), encoding="utf-8")
+            (bdir / "isa_probe.json").write_text(json.dumps({"status": "VERIFIED"}), encoding="utf-8")
+
+            doc, out_p = provenance.generate_provenance(
+                core_name="picorv32",
+                rtl_dir=rtl_dir,
+                sim_bin=sim_bin,
+                build_dir=bdir,
+                out_path=bdir / "provenance.json",
+                strict=True,
+                core_yaml_override=core_yaml,
+                env={},
+            )
+            self.assertEqual(doc["simulator"]["binary_path"], "<external>/Vpicorv32_soc")
+            self.assertEqual(doc["benchmark_artifacts"]["results_json_path"], "<external>/results.json")
+            self.assertEqual(doc["benchmark_artifacts"]["isa_probe_json_path"], "<external>/isa_probe.json")
+            self.assertEqual(doc["core"]["core_yaml_path"], "<external>/core.yaml")
+
+            raw_json = out_p.read_text(encoding="utf-8")
+            for forbidden in ("/home/", "/Users/", "C:\\", "D:\\", str(td_p), "prov_redact_host_"):
+                self.assertNotIn(forbidden, raw_json)
+
+            # 仓内仿真器路径应保留相对 POSIX 路径
+            in_repo_rel = provenance.sanitize_provenance_path(
+                REPO_ROOT / "build" / ".sandbox_sim" / "picorv32" / "Vpicorv32_soc"
+            )
+            self.assertEqual(in_repo_rel, "build/.sandbox_sim/picorv32/Vpicorv32_soc")
+
+            # Schema 拒绝宿主机绝对路径，放行脱敏占位与仓内相对路径
+            win_drive = "C" + ":\\"
+            for bad_bp in (
+                "/home/sample/picorv32-build/Vpicorv32_soc",
+                "/Users/sample/Vpicorv32_soc",
+                f"{win_drive}work\\Vpicorv32_soc",
+                "D:/work/Vpicorv32_soc",
+            ):
+                bad_doc = copy.deepcopy(doc)
+                bad_doc["simulator"]["binary_path"] = bad_bp
+                self.assertTrue(len(provenance.validate_provenance_doc(bad_doc)) > 0, f"must reject {bad_bp}")
+
+            # 仓外脱敏路径下，verify_provenance(--sim-bin) 仍可校验二进制完好性与篡改检测
+            ok_match, checks_match = provenance.verify_provenance(
+                out_p, rtl_dir=rtl_dir, check_artifacts=True, build_dir=bdir, sim_bin=sim_bin
+            )
+            self.assertTrue(ok_match, f"Expected pass with matching sim_bin: {checks_match}")
+            self.assertTrue(any(c["check"] == "sim_binary_sha256" and c["status"] == "PASS" for c in checks_match))
+
+            sim_bin.write_bytes(b"\x7fELF-tampered-binary")
+            ok_tamper, checks_tamper = provenance.verify_provenance(
+                out_p, rtl_dir=rtl_dir, check_artifacts=True, build_dir=bdir, sim_bin=sim_bin
+            )
+            self.assertFalse(ok_tamper)
+            self.assertTrue(any(c["check"] == "sim_binary_sha256" and c["status"] == "FAIL" for c in checks_tamper))
 
 
 class TestRV32UCRvcSuiteSelection(unittest.TestCase):

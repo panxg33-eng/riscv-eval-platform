@@ -127,7 +127,7 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
         self.assertLess(lb_map["picorv32"]["hidden_score"], lb_map["ibex"]["hidden_score"])
 
     def test_repro_redacts_hidden_bundle_and_golden_answers(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="w63_repro_ut_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="hidden_vis_repro_ut_") as tmp:
             tmp_path = Path(tmp)
             priv_dir = tmp_path / "private_secret_bench" / "hid_mem"
             priv_dir.mkdir(parents=True)
@@ -184,7 +184,7 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
                             self.assertNotIn(forbidden, raw)
 
     def test_report_blocks_hidden_log_excerpt_and_renders_valid_html(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="w63_rep_ut_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="hidden_vis_rep_ut_") as tmp:
             tmp_path = Path(tmp)
             # 即使存在同名伪造串口日志，report.py 对 visibility=hidden 也绝不可读取或嵌入 HTML
             fake_log_dir = REPO_ROOT / "build" / "picorv32" / "_ut_hidden_leak_probe" / "run"
@@ -246,7 +246,7 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
             self.assertNotIn(secret, md)
 
     def test_runner_extra_bench_dir_suite_filtering_and_duplicate_rejection(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="w63_suite_ut_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="hidden_vis_suite_ut_") as tmp:
             priv = Path(tmp) / "priv_bench"
             for tname, suite in (("hid_custom_u1", "custom"), ("hid_perf_u1", "bench")):
                 d = priv / tname
@@ -325,7 +325,7 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
             self.assertIn("重名", p_dup.stderr)
 
     def test_repro_cli_from_results_list_and_replay_redacted(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="w63_repro_cli_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="hidden_vis_repro_cli_") as tmp:
             tmp_path = Path(tmp)
             res_json = tmp_path / "results.json"
             res_json.write_text(
@@ -415,7 +415,7 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
                 row["picorv32"]["reason"] = "LEAK_INJECTED_GOLDEN_778899"
                 row["picorv32"]["rel_dir"] = "/private/secret/hid_case_1"
 
-        with tempfile.TemporaryDirectory(prefix="w63_html_sc_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="hidden_vis_html_sc_") as tmp:
             cmp_path = Path(tmp) / "compare_ibex_vs_picorv32.json"
             cmp_path.write_text(json.dumps(cmp_json), encoding="utf-8")
             payload = report.build_report_payload("compare", cmp_json, cmp_path, None)
@@ -460,7 +460,7 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
             self.assertFalse((dump_bin.parent / "actual.sig").exists(), "hidden signature check must not write actual.sig")
 
     def test_provenance_excludes_hidden_tests_from_elf_manifest(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="w63_prov_hid_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="hidden_vis_prov_hid_") as tmp:
             tmp_path = Path(tmp)
             rtl_dir = tmp_path / "rtl"
             rtl_dir.mkdir()

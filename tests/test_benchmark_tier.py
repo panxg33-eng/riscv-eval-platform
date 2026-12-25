@@ -49,7 +49,7 @@ def _make_sample_test_doc(**overrides) -> dict:
     return doc
 
 
-class TestBenchmarkTierW66a(unittest.TestCase):
+class TestBenchmarkTier(unittest.TestCase):
     """验证 正式/缩短双轨结构化标识全链路。"""
 
     def test_test_schema_benchmark_tier_validation(self) -> None:
