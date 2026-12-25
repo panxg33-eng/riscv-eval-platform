@@ -151,8 +151,15 @@
         },
         "env": {
           "type": "object",
-          "additionalProperties": { "type": "string" },
-          "description": "可选：调用 run_script 时注入的默认环境变量"
+          "maxProperties": 8,
+          "propertyNames": {
+            "pattern": "^CORE_CFG_[A-Z0-9_]{1,48}$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^(?:[A-Za-z0-9_]+(?:[.=][A-Za-z0-9_]+)*)?$"
+          },
+          "description": "可选：受控核配置标量环境变量（仅允许 CORE_CFG_* 白名单键与安全标量值，严禁注入系统变量、编译覆盖参数或路径/*_SIM）"
         }
       }
     },

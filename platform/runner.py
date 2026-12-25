@@ -56,6 +56,7 @@ from sandbox import (  # noqa: E402
     resolve_effective_docker_bin,
     run_test_in_docker_sandbox,
     sandbox_temp_base_dir,
+    validate_core_env,
     verify_sandbox_ready,
 )
 
@@ -1078,14 +1079,19 @@ def run_one(
             use_docker_sandbox = sandbox_cfg is not None and sandbox_cfg.mode == "docker"
             if os.name == "nt" and not use_docker_sandbox:
                 return _make_res(ST_FAIL_SIM, "请在 WSL/Linux 环境执行仿真（或使用 --sandbox docker / --no-run 复用已有日志）")
+            try:
+                safe_core_env = validate_core_env(core_cfg.env)
+            except ValueError as exc:
+                wall = round(time.monotonic() - t0, 2)
+                return _make_res(ST_FAIL_SIM, str(exc)[:140], wall_s=wall)
             env = os.environ.copy()
             for stale_key in (
                 "LOAD_DATA", "DUMP_MEM", "EXTRA_CFLAGS", "CM_ITERS", "EMBENCH_GSF",
                 "WAVE", "WAVE_FILE", "MEM_LATENCY", "MEM_STALL_SEED", "MEM_STALL_MAX",
             ):
                 env.pop(stale_key, None)
-            for ek, ev in core_cfg.env.items():
-                env[ek] = os.path.expanduser(os.path.expandvars(ev))
+            for ek, ev in safe_core_env.items():
+                env[ek] = ev
             env["OUT_ROOT"] = str(work_out_root)
             env["ARCH"] = resolve_effective_march(doc["isa"]["march"], core_cfg)
             # 仅在性能极限榜 (--board extreme --opt-override) 下允许覆盖 C 程序编译优化级别；汇编单测保持原配置
@@ -1291,7 +1297,7 @@ def run_one(
             )
             if timer_err:
                 status = ST_FAIL_SIM
-                reason = redact_hidden_reason(status, timer_err) if is_hidden else timer_err
+                reason = sanitize_hidden_reason(status, timer_err) if is_hidden else timer_err
                 cycles = None
                 score = None
         cpi = round(cycles / instret, 3) if (cycles is not None and instret and instret > 0) else None
@@ -3369,7 +3375,11 @@ def main() -> int:
                 sys.path.insert(0, str(Path(__file__).resolve().parent))
             from isa_probe import print_probe_report, run_hardware_isa_probe  # noqa: PLC0415
 
-            rep = run_hardware_isa_probe(core_cfg, jobs=args.jobs)
+            try:
+                rep = run_hardware_isa_probe(core_cfg, jobs=args.jobs, sandbox_cfg=sandbox_cfg)
+            except (FileNotFoundError, ValueError) as exc:
+                print(f"[ERROR] 硬件 ISA 自动探针执行失败 ({core_cfg.name}): {exc}", file=sys.stderr)
+                return 1
             print_probe_report(rep)
             if rep["status"] == "FAIL_MISMATCH":
                 print("[ERROR] 硬件 ISA 自动探针发现 core.yaml 存在虚报扩展/特权级，终止重跑！", file=sys.stderr)
@@ -3576,7 +3586,11 @@ def main() -> int:
                         sys.path.insert(0, str(Path(__file__).resolve().parent))
                     from isa_probe import print_probe_report, run_hardware_isa_probe  # noqa: PLC0415
 
-                    rep = run_hardware_isa_probe(core_cfg, jobs=args.jobs)
+                    try:
+                        rep = run_hardware_isa_probe(core_cfg, jobs=args.jobs, sandbox_cfg=sandbox_cfg)
+                    except (FileNotFoundError, ValueError) as exc:
+                        print(f"[ERROR] 硬件 ISA 自动探针执行失败 ({core_cfg.name}): {exc}", file=sys.stderr)
+                        return 1
                     print_probe_report(rep)
                     if rep["status"] == "FAIL_MISMATCH":
                         print("[ERROR] 硬件 ISA 自动探针发现 core.yaml 存在虚报扩展/特权级，终止评测！", file=sys.stderr)
@@ -3609,7 +3623,11 @@ def main() -> int:
 
             probe_failed = False
             for cfg in cfgs:
-                rep = run_hardware_isa_probe(cfg, jobs=args.jobs)
+                try:
+                    rep = run_hardware_isa_probe(cfg, jobs=args.jobs, sandbox_cfg=sandbox_cfg)
+                except (FileNotFoundError, ValueError) as exc:
+                    print(f"[ERROR] 硬件 ISA 自动探针执行失败 ({cfg.name}): {exc}", file=sys.stderr)
+                    return 1
                 print_probe_report(rep)
                 if rep["status"] == "FAIL_MISMATCH":
                     probe_failed = True
@@ -3726,7 +3744,11 @@ def main() -> int:
             sys.path.insert(0, str(Path(__file__).resolve().parent))
         from isa_probe import print_probe_report, run_hardware_isa_probe  # noqa: PLC0415
 
-        rep = run_hardware_isa_probe(core_cfg, jobs=args.jobs)
+        try:
+            rep = run_hardware_isa_probe(core_cfg, jobs=args.jobs, sandbox_cfg=sandbox_cfg)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[ERROR] 硬件 ISA 自动探针执行失败 ({core_cfg.name}): {exc}", file=sys.stderr)
+            return 1
         print_probe_report(rep)
         if rep["status"] == "FAIL_MISMATCH":
             print("[ERROR] 硬件 ISA 自动探针发现 core.yaml 存在虚报扩展/特权级，终止评测！", file=sys.stderr)

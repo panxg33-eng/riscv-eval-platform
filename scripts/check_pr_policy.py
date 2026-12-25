@@ -34,6 +34,7 @@ FORBIDDEN_ENV_NAMES = {
     "ENV",
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
+    "LD_AUDIT",
     "PATH",
     "PYTHONPATH",
     "PYTHONSTARTUP",
@@ -43,7 +44,40 @@ FORBIDDEN_ENV_NAMES = {
     "HOME",
     "GITHUB_ENV",
     "GITHUB_PATH",
+    "SHELLOPTS",
+    "PS4",
+    "TMPDIR",
 }
+
+FORBIDDEN_SIM_ENV_BUILD_KEYS = {
+    "CC",
+    "CXX",
+    "CFLAGS",
+    "CXXFLAGS",
+    "LDFLAGS",
+    "OPT",
+    "ARCH",
+    "EXTRA_CFLAGS",
+    "CM_ITERS",
+    "EMBENCH_GSF",
+    "MEM_LATENCY",
+    "MEM_STALL_SEED",
+    "MEM_STALL_MAX",
+}
+
+FORBIDDEN_SIM_ENV_PATH_KEYS = {
+    "IBEX_DIR",
+    "OUT_ROOT",
+    "LOAD_DATA",
+    "DUMP_MEM",
+    "WAVE",
+    "WAVE_FILE",
+    "PC_HIST",
+}
+
+FORBIDDEN_SIM_ENV_SUFFIXES = ("_SIM", "_DIR", "_BUILD_DIR", "_ROOT", "_PATH")
+SAFE_SIM_ENV_KEY_RE = re.compile(r"^CORE_CFG_[A-Z0-9_]{1,48}$")
+SAFE_SIM_ENV_VAL_RE = re.compile(r"^(?:[A-Za-z0-9_]+(?:[.=][A-Za-z0-9_]+)*)?$")
 
 PROTECTED_PREFIXES = (
     ".github/",
@@ -132,6 +166,47 @@ def check_core_directory(
         errors.append(
             f"cores/{core_name}/core.yaml: metrics_support.cycles_source 必须为 'mmio_timer'（当前为 '{cycles_src}'）"
         )
+
+    # 1.5 sim.env 严格白名单与防逃逸/编译覆盖注入审计
+    sim_env = (doc.get("sim") or {}).get("env")
+    if sim_env is not None:
+        if not isinstance(sim_env, dict):
+            errors.append(f"cores/{core_name}/core.yaml: sim.env 必须为键值对象")
+        else:
+            for raw_k, raw_v in sim_env.items():
+                ek = str(raw_k)
+                if ek in FORBIDDEN_ENV_NAMES:
+                    errors.append(
+                        f"cores/{core_name}/core.yaml: sim.env 禁止注入危险系统环境变量 '{ek}'"
+                    )
+                elif ek in FORBIDDEN_SIM_ENV_BUILD_KEYS:
+                    errors.append(
+                        f"cores/{core_name}/core.yaml: sim.env 禁止注入编译/基准覆盖变量 '{ek}'"
+                    )
+                elif ek in FORBIDDEN_SIM_ENV_PATH_KEYS or ek.endswith(FORBIDDEN_SIM_ENV_SUFFIXES):
+                    errors.append(
+                        f"cores/{core_name}/core.yaml: sim.env 禁止注入宿主机路径或仿真器覆盖变量 '{ek}'"
+                    )
+                elif not SAFE_SIM_ENV_KEY_RE.match(ek):
+                    errors.append(
+                        f"cores/{core_name}/core.yaml: sim.env 键 '{ek}' 不在白名单内（仅允许 CORE_CFG_*）"
+                    )
+
+                if not isinstance(raw_v, str):
+                    errors.append(f"cores/{core_name}/core.yaml: sim.env['{ek}'] 必须为字符串")
+                else:
+                    if (
+                        ".." in raw_v
+                        or "/" in raw_v
+                        or "\\" in raw_v
+                        or "$" in raw_v
+                        or "`" in raw_v
+                        or raw_v.startswith(("-", "~"))
+                        or not SAFE_SIM_ENV_VAL_RE.match(raw_v)
+                    ):
+                        errors.append(
+                            f"cores/{core_name}/core.yaml: sim.env['{ek}']='{raw_v}' 包含非法路径、参数或字符注入"
+                        )
 
     # 2. adapter/ 防伪造审计
     adapter_dir = core_dir / "adapter"

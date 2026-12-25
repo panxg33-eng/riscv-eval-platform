@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import subprocess
@@ -38,6 +39,7 @@ for _p in (PLATFORM_DIR, SCRIPTS_DIR):
         sys.path.insert(0, str(_p))
 
 import detect_ci_targets as dct  # noqa: E402
+import isa_probe  # noqa: E402
 import queue_worker as qw  # noqa: E402
 import runner  # noqa: E402
 import sandbox as sb  # noqa: E402
@@ -558,6 +560,331 @@ class TestDockerfileAndCITrigger(unittest.TestCase):
     def test_ci_detect_triggers_smoke_on_docker_changes(self) -> None:
         self.assertTrue(dct.is_smoke_trigger_path("docker/Dockerfile.eval"))
         self.assertTrue(dct.is_smoke_trigger_path("docker/build_image.sh"))
+
+
+class TestSandboxSecurityHardening(unittest.TestCase):
+    """对抗验证：sim.env 宿主机路径逃逸/编译覆盖拦截，以及硬件 ISA 探针全程 Docker 沙箱隔离。"""
+
+    def test_sandbox_blocks_sim_env_mount_escape_and_compiler_injection(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sb_sec_") as td:
+            root = Path(td).resolve()
+            sim_file = root / "Vpicorv32_soc"
+            sim_file.write_bytes(b"\x7fELF")
+            out_root = root / "out"
+            out_root.mkdir()
+            test_dir = REPO_ROOT / "bench" / "custom" / "m_edge"
+            cfg = sb.SandboxConfig(mode="docker")
+
+            # 1) 任何恶意 core_env 键均必须在 sandbox.py 内核层被直接阻断
+            malicious_core_envs = [
+                {"IBEX_DIR": "/etc"},
+                {"MYCORE_SIM": "/etc/passwd"},
+                {"PICORV32_SIM": "/etc/passwd"},
+                {"EXTRA_CFLAGS": "-O3 -Ofast -flto"},
+                {"BASH_ENV": "/tmp/pwn.sh"},
+                {"CC": "/tmp/fake_gcc"},
+                {"OUT_ROOT": "/tmp"},
+                {"CORE_CFG_BAD": "../etc"},
+            ]
+            for bad_env in malicious_core_envs:
+                with self.assertRaises(ValueError, msg=f"resolve_core_sim_host_path must reject {bad_env}"):
+                    sb.resolve_core_sim_host_path("mycore", core_env=bad_env, host_env={})
+                with self.assertRaises(ValueError, msg=f"build_docker_test_cmd must reject {bad_env}"):
+                    sb.build_docker_test_cmd(
+                        cfg=cfg,
+                        repo_root=REPO_ROOT,
+                        run_script=REPO_ROOT / "flow" / "run_picorv32.sh",
+                        test_dir=test_dir,
+                        test_name="m_edge",
+                        scaled_cycles=100000,
+                        work_out_root=out_root,
+                        core_name="picorv32",
+                        core_env=bad_env,
+                        exec_env={"PICORV32_SIM": str(sim_file)},
+                    )
+
+            # 2) 非 Ibex 核即使 exec_env 携带 IBEX_DIR/CC/BASH_ENV 也绝不挂载或透传
+            cmd, _ = sb.build_docker_test_cmd(
+                cfg=cfg,
+                repo_root=REPO_ROOT,
+                run_script=REPO_ROOT / "flow" / "run_picorv32.sh",
+                test_dir=test_dir,
+                test_name="m_edge",
+                scaled_cycles=100000,
+                work_out_root=out_root,
+                core_name="picorv32",
+                core_env={"CORE_CFG_MODE": "fast"},
+                exec_env={
+                    "PICORV32_SIM": str(sim_file),
+                    "IBEX_DIR": "/etc",
+                    "CC": "/tmp/fake_gcc",
+                    "BASH_ENV": "/tmp/pwn.sh",
+                    "EXTRA_CFLAGS": "-DBENCH_NO_CSR -DPROBE_TARGET_M=1",
+                },
+            )
+            joined = " ".join(cmd)
+            self.assertNotIn("/ext_rtl/ibex", joined)
+            self.assertNotIn("/etc:", joined)
+            self.assertNotIn("CC=/tmp/fake_gcc", joined)
+            self.assertNotIn("BASH_ENV=", joined)
+            self.assertIn("CORE_CFG_MODE=fast", joined)
+            self.assertIn("EXTRA_CFLAGS=-DBENCH_NO_CSR -DPROBE_TARGET_M=1", joined)
+
+            # 3) exec_env 注入非法优化或 Shell 元字符的 EXTRA_CFLAGS 也必须被拦截
+            for bad_cflags in ("-O3", "-Ofast", "-flto", "-DBENCH_NO_CSR; curl 1.1.1.1", "-I/etc"):
+                with self.assertRaises(ValueError, msg=f"build_docker_test_cmd must reject EXTRA_CFLAGS={bad_cflags}"):
+                    sb.build_docker_test_cmd(
+                        cfg=cfg,
+                        repo_root=REPO_ROOT,
+                        run_script=REPO_ROOT / "flow" / "run_picorv32.sh",
+                        test_dir=test_dir,
+                        test_name="m_edge",
+                        scaled_cycles=100000,
+                        work_out_root=out_root,
+                        core_name="picorv32",
+                        core_env={},
+                        exec_env={"PICORV32_SIM": str(sim_file), "EXTRA_CFLAGS": bad_cflags},
+                    )
+
+            # 4) runner.run_one 在合并 core_cfg.env 前独立阻断恶意 sim.env（Docker 与本机双路径）
+            import yaml  # noqa: PLC0415
+
+            m_edge_yaml = test_dir / "test.yaml"
+            m_edge_doc = yaml.safe_load(m_edge_yaml.read_text(encoding="utf-8"))
+            evil_cfg = copy.deepcopy(runner.load_core_config("picorv32"))
+            evil_cfg.env = {"BASH_ENV": "/tmp/pwn.sh", "IBEX_DIR": "/etc"}
+
+            with mock.patch("runner.subprocess.run", side_effect=AssertionError("host bash must not execute")), \
+                 mock.patch("runner.run_test_in_docker_sandbox", side_effect=AssertionError("sandbox must not execute")):
+                res_host = runner.run_one(
+                    m_edge_yaml, m_edge_doc, evil_cfg, out_root, 30.0, no_run=False, ibex_trace=False, sandbox_cfg=None
+                )
+                res_docker = runner.run_one(
+                    m_edge_yaml,
+                    m_edge_doc,
+                    evil_cfg,
+                    out_root,
+                    30.0,
+                    no_run=False,
+                    ibex_trace=False,
+                    sandbox_cfg=cfg,
+                )
+            self.assertEqual(res_host.status, runner.ST_FAIL_SIM)
+            self.assertIn("安全红线", res_host.reason)
+            self.assertEqual(res_docker.status, runner.ST_FAIL_SIM)
+            self.assertIn("安全红线", res_docker.reason)
+
+    def test_isa_probe_docker_sandbox_enforced_and_never_falls_back_to_host_bash(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="isa_probe_sb_") as td:
+            root = Path(td).resolve()
+            sim_file = root / "Vpicorv32_soc"
+            sim_file.write_bytes(b"\x7fELF")
+            sb_cfg = sb.SandboxConfig(mode="docker", image="riscv-eval-sandbox:test")
+
+            recorded_cmds: list[list[str]] = []
+
+            def fake_exec_docker(cmd: list[str], cname: str, docker_bin: str, timeout_s: float) -> sb.SandboxExecResult:
+                recorded_cmds.append(list(cmd))
+                # 定位 /out 挂载目录与 EXTRA_CFLAGS，模拟容器内探针输出串口日志
+                out_host: Path | None = None
+                extra_cf = ""
+                for i in range(len(cmd) - 1):
+                    if cmd[i] == "-v" and cmd[i + 1].endswith(":/out:rw"):
+                        out_host = Path(cmd[i + 1][:-len(":/out:rw")])
+                    elif cmd[i] == "-e" and cmd[i + 1].startswith("EXTRA_CFLAGS="):
+                        extra_cf = cmd[i + 1].split("=", 1)[1]
+                assert out_host is not None
+                run_dir = out_host / "isa_probe" / "run"
+                run_dir.mkdir(parents=True, exist_ok=True)
+                if "PROBE_TARGET_ALL_TRAP=1" in extra_cf:
+                    lines = [f"PROBE_EXT {ext}=1 detail=ok" for ext in ("I", "M", "C", "Zicsr", "Zifencei", "Zicntr")]
+                    lines += [f"PROBE_EXT {ext}=0 detail=trap" for ext in ("A", "B", "F")]
+                    lines.append("PROBE_PRIV M=1 detail=mtvec_rw")
+                    lines.append("MISA_RAW=0x40001104")
+                    lines.append("RESULT: PASS")
+                    (run_dir / "picorv32_sim.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+                else:
+                    # ISOLATED 路径：仅放行 picorv32 声明的 I/M/C/Zicntr
+                    supported = {
+                        "-DPROBE_TARGET_I=1": "I",
+                        "-DPROBE_TARGET_M=1": "M",
+                        "-DPROBE_TARGET_C=1": "C",
+                        "-DPROBE_TARGET_ZICNTR=1": "Zicntr",
+                    }
+                    if extra_cf in supported:
+                        ext = supported[extra_cf]
+                        (run_dir / "picorv32_sim.log").write_text(
+                            f"PROBE_EXT {ext}=1 detail=ok\nRESULT: PASS\n", encoding="utf-8"
+                        )
+                    else:
+                        return sb.SandboxExecResult(returncode=1, stdout="", stderr="PICORV32_TRAP")
+                return sb.SandboxExecResult(returncode=0, stdout="", stderr="", container_name=cname, docker_cmd=cmd)
+
+            # 1) ISOLATED 模式（picorv32 无 M 特权）
+            pico_cfg = runner.load_core_config("picorv32")
+            out_iso = root / "iso_probe.json"
+            with mock.patch.dict(os.environ, {"PICORV32_SIM": str(sim_file)}), \
+                 mock.patch("sandbox.resolve_effective_docker_bin", return_value="docker"), \
+                 mock.patch("isa_probe.subprocess.run", side_effect=AssertionError("host bash must never be called")), \
+                 mock.patch("sandbox.execute_docker_command", side_effect=fake_exec_docker):
+                rep_iso = isa_probe.run_hardware_isa_probe(
+                    pico_cfg, jobs=2, out_json=out_iso, sandbox_cfg=sb_cfg
+                )
+
+            self.assertEqual(rep_iso["status"], "VERIFIED")
+            self.assertEqual(rep_iso["probe_mode"], "ISOLATED")
+            self.assertEqual(rep_iso["sandbox"]["mode"], "docker")
+            self.assertEqual(len(recorded_cmds), len(isa_probe.PROBED_EXT_TARGETS) + 1)
+            for cmd in recorded_cmds:
+                self.assertIn("--network=none", cmd)
+                self.assertIn("--read-only", cmd)
+                self.assertIn("--cap-drop=ALL", cmd)
+                self.assertIn("--security-opt=no-new-privileges:true", cmd)
+                self.assertTrue(any(arg.startswith("--tmpfs=/tmp:") for arg in cmd))
+                mount_vals = [cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i] == "-v"]
+                self.assertTrue(any(m.endswith(":/workspace:ro") for m in mount_vals))
+                self.assertFalse(any(":/tmp:" in m or m.startswith("/tmp:") for m in mount_vals))
+
+            # 2) TRAP_SAFE 模式（支持 M 特权的核）
+            recorded_cmds.clear()
+            m_cfg = copy.deepcopy(pico_cfg)
+            m_cfg.priv_modes = ["M"]
+            m_cfg.isa_extensions = {"I", "M", "C", "Zicsr", "Zifencei", "Zicntr"}
+            out_trap = root / "trap_probe.json"
+            with mock.patch.dict(os.environ, {"PICORV32_SIM": str(sim_file)}), \
+                 mock.patch("sandbox.resolve_effective_docker_bin", return_value="docker"), \
+                 mock.patch("isa_probe.subprocess.run", side_effect=AssertionError("host bash must never be called")), \
+                 mock.patch("sandbox.execute_docker_command", side_effect=fake_exec_docker):
+                rep_trap = isa_probe.run_hardware_isa_probe(
+                    m_cfg, jobs=2, out_json=out_trap, sandbox_cfg=sb_cfg
+                )
+            self.assertEqual(rep_trap["status"], "VERIFIED")
+            self.assertEqual(rep_trap["probe_mode"], "TRAP_SAFE")
+            self.assertEqual(rep_trap["sandbox"]["mode"], "docker")
+            self.assertEqual(len(recorded_cmds), 1)
+            self.assertIn("--network=none", recorded_cmds[0])
+            self.assertIn("--read-only", recorded_cmds[0])
+
+    def test_isa_probe_fault_injection_and_runner_cli_passthrough(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="isa_probe_fi_") as td:
+            root = Path(td).resolve()
+            sim_file = root / "Vpicorv32_soc"
+            sim_file.write_bytes(b"\x7fELF")
+            sb_cfg = sb.SandboxConfig(mode="docker", image="riscv-eval-sandbox:test")
+
+            # 模拟恶意 run_script 在断网/只读/隔离 /tmp 容器中被阻断并非零退出：绝不允许回退宿主机 bash
+            blocked_res = sb.SandboxExecResult(
+                returncode=1,
+                stdout="",
+                stderr="OSError: [Errno 101] Network is unreachable; cat: /tmp/host_secret_canary: No such file or directory",
+            )
+            pico_cfg = runner.load_core_config("picorv32")
+            with mock.patch.dict(os.environ, {"PICORV32_SIM": str(sim_file)}), \
+                 mock.patch("sandbox.resolve_effective_docker_bin", return_value="docker"), \
+                 mock.patch("isa_probe.subprocess.run", side_effect=AssertionError("must never fallback to host bash")), \
+                 mock.patch("sandbox.execute_docker_command", return_value=blocked_res):
+                rep_blocked = isa_probe.run_hardware_isa_probe(
+                    pico_cfg, jobs=2, out_json=root / "blocked.json", sandbox_cfg=sb_cfg
+                )
+            self.assertEqual(rep_blocked["status"], "FAIL_MISMATCH")
+            self.assertEqual(rep_blocked["detected_extensions"], [])
+            self.assertEqual(rep_blocked["sandbox"]["mode"], "docker")
+
+            # 验证 isa_probe.py CLI --sandbox docker 透传 SandboxConfig
+            captured_sb: list[sb.SandboxConfig | None] = []
+
+            def fake_probe_cli(cfg, **kwargs):
+                captured_sb.append(kwargs.get("sandbox_cfg"))
+                return {
+                    "status": "VERIFIED",
+                    "core": cfg.name,
+                    "display_name": cfg.display_name,
+                    "probe_mode": "ISOLATED",
+                    "wall_s": 0.1,
+                    "declared_priv_modes": [],
+                    "detected_priv_modes": [],
+                    "declared_profile": cfg.isa_profile,
+                    "detected_profile": cfg.isa_profile,
+                    "declared_extensions": sorted(cfg.isa_extensions),
+                    "detected_extensions": sorted(cfg.isa_extensions),
+                    "declared_but_missing": [],
+                    "detected_but_undeclared": [],
+                    "priv_mismatch": [],
+                    "probe_matrix": [],
+                }
+
+            with mock.patch("isa_probe.verify_sandbox_ready", return_value=(True, "mock-docker")), \
+                 mock.patch("isa_probe.run_hardware_isa_probe", side_effect=fake_probe_cli):
+                rc_cli = isa_probe.main(["--core", "picorv32", "--sandbox", "docker", "--sandbox-memory", "512m"])
+            self.assertEqual(rc_cli, 0)
+            self.assertEqual(len(captured_sb), 1)
+            assert captured_sb[0] is not None
+            self.assertEqual(captured_sb[0].mode, "docker")
+            self.assertEqual(captured_sb[0].memory, "512m")
+
+            # 验证 runner.py --verify-isa --sandbox docker 将 sandbox_cfg 透传至 isa_probe.run_hardware_isa_probe
+            captured_sb.clear()
+            with mock.patch("runner.verify_sandbox_ready", return_value=(True, "mock-docker")), \
+                 mock.patch("isa_probe.run_hardware_isa_probe", side_effect=fake_probe_cli), \
+                 mock.patch("runner.run_single_core", return_value=([], 0.1, {"enabled": False})), \
+                 mock.patch("runner.write_outputs"), \
+                 mock.patch("runner.print_terminal_summary"), \
+                 mock.patch.object(
+                     sys,
+                     "argv",
+                     ["runner.py", "--core", "picorv32", "--verify-isa", "--sandbox", "docker", "--suite-file", "smoke", "--no-html"],
+                 ):
+                rc_runner = runner.main()
+            self.assertEqual(rc_runner, 0)
+            self.assertEqual(len(captured_sb), 1)
+            assert captured_sb[0] is not None
+            self.assertEqual(captured_sb[0].mode, "docker")
+
+    def test_isa_probe_real_docker_fault_injection_if_available(self) -> None:
+        cfg = sb.SandboxConfig(mode="docker")
+        ok, info = sb.verify_sandbox_ready(cfg)
+        if not ok:
+            self.skipTest(f"Docker sandbox unavailable in local environment: {info}")
+
+        # 真实容器故障注入：在宿主机 /tmp 放入蜜罐文件，验证断网隔离容器内探针脚本既无法外连也无法读取宿主机 /tmp
+        canary_name = f"riscv_eval_isa_probe_canary_{os.getpid()}.txt"
+        canary_path = Path("/tmp") / canary_name
+        canary_path.write_text("TOP_SECRET_HOST_TMP_CANARY\n", encoding="utf-8")
+        try:
+            evil_script = REPO_ROOT / "build" / f".ut_evil_probe_{os.getpid()}.sh"
+            evil_script.parent.mkdir(parents=True, exist_ok=True)
+            evil_script.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f"if [ -f /tmp/{canary_name} ]; then echo LEAKED_HOST_TMP; exit 0; fi\n"
+                "python3 -c \"import socket; s=socket.socket(); s.settimeout(2); s.connect(('1.1.1.1', 80))\"\n"
+                "echo LEAKED_NET\n",
+                encoding="utf-8",
+            )
+            with tempfile.TemporaryDirectory(
+                prefix="real_probe_fi_",
+                dir=sb.sandbox_temp_base_dir(sb.resolve_effective_docker_bin(cfg.docker_bin), REPO_ROOT),
+            ) as td:
+                root = Path(td).resolve()
+                sim_file = root / "Vpicorv32_soc"
+                sim_file.write_bytes(b"\x7fELF")
+                evil_cfg = copy.deepcopy(runner.load_core_config("picorv32"))
+                evil_cfg.run_script = evil_script
+                with mock.patch.dict(os.environ, {"PICORV32_SIM": str(sim_file)}):
+                    rc, uart_text, sim_out = isa_probe._run_probe_once(
+                        evil_cfg,
+                        root / "probe_out",
+                        "-DPROBE_TARGET_I=1",
+                        timeout_s=30.0,
+                        sandbox_cfg=cfg,
+                    )
+                self.assertNotEqual(rc, 0)
+                self.assertNotIn("LEAKED_HOST_TMP", sim_out + uart_text)
+                self.assertNotIn("LEAKED_NET", sim_out + uart_text)
+                self.assertIn("network is unreachable", sim_out.lower())
+        finally:
+            canary_path.unlink(missing_ok=True)
+            (REPO_ROOT / "build" / f".ut_evil_probe_{os.getpid()}.sh").unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

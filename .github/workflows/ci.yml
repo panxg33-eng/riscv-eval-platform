@@ -512,6 +512,13 @@ jobs:
           fi
           python3 platform/sandbox.py build-sim --core "$TARGET_CORE" --rtl-dir "$CORE_SRC_DIR"
 
+      - name: Run hardware ISA probe in network-disabled Docker sandbox (${{ matrix.core }} vs baseline)
+        run: |
+          python3 platform/isa_probe.py \
+            --core "${BASELINE_CORE},${TARGET_CORE}" \
+            --sandbox docker \
+            -j 4
+
       - name: Fetch private hidden performance benchmark suite (if configured)
         env:
           HIDDEN_BENCH_REPO: ${{ secrets.HIDDEN_BENCH_REPO }}
@@ -523,7 +530,14 @@ jobs:
             echo "::add-mask::$HIDDEN_BENCH_REPO"
             REPO_SPEC="${HIDDEN_BENCH_REPO#https://github.com/}"
             REPO_SPEC="${REPO_SPEC%.git}"
-            git clone --depth 1 --quiet "https://x-access-token:${HIDDEN_BENCH_TOKEN}@github.com/${REPO_SPEC}.git" "$HIDDEN_DIR"
+            AUTH_B64="$(printf 'x-access-token:%s' "$HIDDEN_BENCH_TOKEN" | base64 | tr -d '\n')"
+            echo "::add-mask::$AUTH_B64"
+            trap 'unset AUTH_B64; rm -rf "$HIDDEN_DIR/.git"' EXIT
+            git -c http.extraheader="AUTHORIZATION: basic ${AUTH_B64}" \
+              clone --depth 1 --quiet "https://github.com/${REPO_SPEC}.git" "$HIDDEN_DIR"
+            unset AUTH_B64
+            rm -rf "$HIDDEN_DIR/.git"
+            test ! -e "$HIDDEN_DIR/.git"
             chmod 700 "$HIDDEN_DIR"
             echo "HIDDEN_BENCH_DIR=$HIDDEN_DIR" >> "$GITHUB_ENV"
             echo "[INFO] Private hidden performance suite mounted for sandboxed anti-cheat evaluation."
@@ -547,7 +561,6 @@ jobs:
           set +e
           python3 platform/runner.py \
             --compare "${BASELINE_CORE},${TARGET_CORE}" \
-            --verify-isa \
             --suite-file "$SUITE_FILE" \
             --sandbox docker \
             "${EXTRA_MEM_ARGS[@]}" \
@@ -782,6 +795,9 @@ jobs:
           probe = json.loads((out_dir / "isa_probe.json").read_text(encoding="utf-8"))
           assert probe.get("status") in ("VERIFIED", "WARN_UNDECLARED"), (
               f"ISA probe failed for {core}: {probe.get('status')}"
+          )
+          assert (probe.get("sandbox") or {}).get("mode") == "docker", (
+              f"Expected ISA probe to run in docker sandbox for {core}, got {probe.get('sandbox')}"
           )
 
           prov = json.loads((out_dir / "provenance.json").read_text(encoding="utf-8"))

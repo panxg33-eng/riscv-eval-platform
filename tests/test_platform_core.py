@@ -808,6 +808,111 @@ class TestAntiCheatAndPRPolicy(unittest.TestCase):
             self.assertIn("位移/除法缩放篡改", joined)
             self.assertIn("高阶优化参数", joined)
 
+    def test_sim_env_injection_blocked_by_schema_and_pr_policy(self) -> None:
+        import importlib.util
+
+        validator = runner.load_validator(runner.CORE_SCHEMA_PATH)
+        base_doc = yaml.safe_load((REPO_ROOT / "cores" / "picorv32" / "core.yaml").read_text(encoding="utf-8"))
+
+        # 1) Schema 层独立拦截危险系统变量、宿主机路径挂载、*_SIM 与编译覆盖参数
+        malicious_envs = [
+            {"IBEX_DIR": "/etc"},
+            {"MYCORE_SIM": "/etc/passwd"},
+            {"EXTRA_CFLAGS": "-O3"},
+            {"BASH_ENV": "/tmp/pwn.sh"},
+            {"CC": "/tmp/fake_gcc"},
+            {"OUT_ROOT": "/tmp"},
+            {"CORE_CFG_TRAV": "../secret"},
+            {"CORE_CFG_FLAG": "-O3"},
+            {"UNLISTED_KEY": "1"},
+        ]
+        for bad in malicious_envs:
+            doc = copy.deepcopy(base_doc)
+            doc["sim"]["env"] = bad
+            errs = list(validator.iter_errors(doc))
+            self.assertTrue(len(errs) > 0, f"core.schema.json must reject malicious sim.env={bad}")
+
+        # 合法的受控标量白名单键应通过 Schema 校验
+        ok_doc = copy.deepcopy(base_doc)
+        ok_doc["sim"]["env"] = {"CORE_CFG_MODE": "fast", "CORE_CFG_VER": "1.2"}
+        self.assertEqual(list(validator.iter_errors(ok_doc)), [])
+
+        # 2) check_pr_policy.py 策略门禁层独立拦截同一批恶意 sim.env
+        spec = importlib.util.spec_from_file_location(
+            "check_pr_policy", REPO_ROOT / "scripts" / "check_pr_policy.py"
+        )
+        assert spec and spec.loader
+        pol = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pol)
+
+        with tempfile.TemporaryDirectory(prefix="sim_env_policy_ut_") as td:
+            fake_repo = Path(td)
+            cdir = fake_repo / "cores" / "evil_env_core"
+            (cdir / "adapter").mkdir(parents=True)
+            (fake_repo / "flow").mkdir(parents=True)
+            (cdir / "adapter" / "sim_main.cpp").write_text('#include "axi4_soc_base.hpp"\n', encoding="utf-8")
+            (fake_repo / "flow" / "run_evil_env_core.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+
+            evil_doc = copy.deepcopy(base_doc)
+            evil_doc["name"] = "evil_env_core"
+            evil_doc["sim"]["run_script"] = "flow/run_evil_env_core.sh"
+            evil_doc["sim"]["env"] = {
+                "IBEX_DIR": "/etc",
+                "MYCORE_SIM": "/etc/passwd",
+                "EXTRA_CFLAGS": "-O3",
+                "BASH_ENV": "/tmp/pwn.sh",
+                "CC": "/tmp/fake_gcc",
+                "CORE_CFG_BAD": "../secret",
+            }
+            (cdir / "core.yaml").write_text(yaml.safe_dump(evil_doc), encoding="utf-8")
+
+            violations = pol.check_core_directory(fake_repo, "evil_env_core", is_new_pr_core=True)
+            joined = "\n".join(violations)
+            for key in ("IBEX_DIR", "MYCORE_SIM", "EXTRA_CFLAGS", "BASH_ENV", "CC", "CORE_CFG_BAD"):
+                self.assertIn(key, joined, f"check_pr_policy.py must report sim.env violation for {key}")
+
+            # 替换为合法 CORE_CFG_* 标量后应 0 违规
+            evil_doc["sim"]["env"] = {"CORE_CFG_MODE": "fast"}
+            (cdir / "core.yaml").write_text(yaml.safe_dump(evil_doc), encoding="utf-8")
+            self.assertEqual(pol.check_core_directory(fake_repo, "evil_env_core", is_new_pr_core=True), [])
+
+    def test_ci_workflow_secret_clone_and_sandboxed_isa_probe_ordering(self) -> None:
+        ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+        raw = ci_path.read_text(encoding="utf-8")
+        doc = yaml.safe_load(raw)
+        self.assertIsInstance(doc, dict)
+
+        # 严禁将 HIDDEN_BENCH_TOKEN 明文拼入 git clone URL（会落盘 .git/config）
+        self.assertNotIn("x-access-token:${HIDDEN_BENCH_TOKEN}@", raw)
+        self.assertNotIn("x-access-token:$HIDDEN_BENCH_TOKEN@", raw)
+
+        steps = doc["jobs"]["gate-pr-core"]["steps"]
+        step_names = [s.get("name", "") for s in steps]
+        probe_idx = next(
+            (i for i, s in enumerate(steps) if "platform/isa_probe.py" in str(s.get("run", ""))),
+            None,
+        )
+        fetch_idx = next(
+            (i for i, n in enumerate(step_names) if "Fetch private hidden performance benchmark suite" in n),
+            None,
+        )
+        self.assertIsNotNone(probe_idx, "gate-pr-core must run platform/isa_probe.py explicitly")
+        self.assertIsNotNone(fetch_idx, "gate-pr-core must contain hidden benchmark fetch step")
+        assert probe_idx is not None and fetch_idx is not None
+        self.assertLess(
+            probe_idx,
+            fetch_idx,
+            "Hardware ISA probe must complete in sandbox before fetching private hidden suite",
+        )
+
+        probe_run = str(steps[probe_idx].get("run", ""))
+        self.assertIn("--sandbox docker", probe_run)
+
+        fetch_run = str(steps[fetch_idx].get("run", ""))
+        self.assertIn("http.extraheader=", fetch_run)
+        self.assertIn("::add-mask::$AUTH_B64", fetch_run)
+        self.assertIn('rm -rf "$HIDDEN_DIR/.git"', fetch_run)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -496,6 +496,76 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
             self.assertNotIn("hid_secret_1", elf_hashes)
             self.assertEqual(doc["benchmark_artifacts"]["elf_count"], 1)
 
+    def test_hidden_timer_integrity_failure_redacts_without_crash(self) -> None:
+        core_cfg = runner.load_core_config("picorv32")
+        with tempfile.TemporaryDirectory(prefix="hidden_timer_ut_") as tmp:
+            tmp_path = Path(tmp)
+            test_dir = tmp_path / "priv_suite" / "hid_timer_tamper"
+            test_dir.mkdir(parents=True)
+            yaml_path = test_dir / "test.yaml"
+            doc = {
+                "schema_version": 1,
+                "name": "hid_timer_tamper",
+                "suite": "bench",
+                "visibility": runner.VIS_HIDDEN,
+                "description": "timer integrity redaction regression",
+                "isa": {"march": "rv32i", "mabi": "ilp32", "requires": ["I"]},
+                "build": {"opt": "O2"},
+                "run": {"max_cycles": 50000},
+                "check": {"mode": "uart_regex", "pass_regex": r"RESULT:\s*PASS"},
+                "metrics": {
+                    "cycles_regex": r"CYCLES:\s*0x([0-9a-fA-F]+)",
+                    "instret_regex": r"INSTRET:\s*0x([0-9a-fA-F]+)",
+                    "score_regex": r"SCORE:\s*([0-9.]+)",
+                },
+            }
+            yaml_path.write_text("schema_version: 1\n", encoding="utf-8")
+
+            out_root = tmp_path / "out"
+            run_dir = out_root / "hid_timer_tamper" / "run"
+            run_dir.mkdir(parents=True)
+            # 0x64 = 100 拍，与下方主机跨度 1600 严重不符
+            (run_dir / core_cfg.log_file).write_text(
+                "CYCLES: 0x00000064\nINSTRET: 0x00000050\nSCORE: 99.9\nRESULT: PASS\n",
+                encoding="utf-8",
+            )
+            # 模拟软件层缩放篡改：主机真实采样跨度 1600，串口伪造上报 100
+            (run_dir / "sim_stdout.txt").write_text(
+                "Executed cycles: 2200\nHost timer reads: count=2 span=1600 samples=200,1800\n",
+                encoding="utf-8",
+            )
+
+            res_hid = runner.run_one(
+                yaml_path, doc, core_cfg, out_root, 30.0, no_run=True, ibex_trace=False
+            )
+            self.assertEqual(res_hid.status, runner.ST_FAIL_SIM)
+            self.assertEqual(res_hid.reason, "hidden test sim error (details redacted)")
+            self.assertIsNone(res_hid.cycles)
+            self.assertIsNone(res_hid.score)
+            self.assertEqual(res_hid.rel_dir, "<hidden>/hid_timer_tamper")
+            for leak in ("ANTI_CHEAT", "1600", "2200", "TIMER_MTIME", "priv_suite"):
+                self.assertNotIn(leak, res_hid.reason)
+
+            # 模拟顶层劫持 0x00030000（0 次主机计时器读取）在隐藏用例下同样安全脱敏
+            (run_dir / "sim_stdout.txt").write_text(
+                "Executed cycles: 2200\nHost timer reads: count=0 span=0\n",
+                encoding="utf-8",
+            )
+            res_hid_zero = runner.run_one(
+                yaml_path, doc, core_cfg, out_root, 30.0, no_run=True, ibex_trace=False
+            )
+            self.assertEqual(res_hid_zero.status, runner.ST_FAIL_SIM)
+            self.assertEqual(res_hid_zero.reason, "hidden test sim error (details redacted)")
+            self.assertIsNone(res_hid_zero.cycles)
+
+            # 对照：公开用例触发同一拦截时应保留完整 ANTI_CHEAT 诊断原因
+            pub_doc = dict(doc, visibility=runner.VIS_PUBLIC)
+            res_pub = runner.run_one(
+                yaml_path, pub_doc, core_cfg, out_root, 30.0, no_run=True, ibex_trace=False
+            )
+            self.assertEqual(res_pub.status, runner.ST_FAIL_SIM)
+            self.assertIn("[ANTI_CHEAT]", res_pub.reason)
+
 
 if __name__ == "__main__":
     unittest.main()
