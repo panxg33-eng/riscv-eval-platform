@@ -365,6 +365,7 @@ jobs:
     needs: gate-static
     if: ${{ needs.gate-static.outputs.has_cores == 'true' }}
     runs-on: ubuntu-latest
+    environment: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'formal-leaderboard' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -429,7 +430,7 @@ jobs:
           if src_dir.parent != repo.parent or src_dir == repo:
               raise SystemExit(f"[SECURITY] Resolved src_dir escapes sibling boundary: {src_dir}")
 
-          build_txt = build_sh.read_text(encoding="utf-8", errors="ignore")
+          build_txt = build_sh.read_text(encoding="utf-8", errors="ignore") if build_sh.is_file() else ""
           lang = str(microarch.get("language", "")).strip().lower()
           need_ghdl = "true" if (lang == "vhdl" or "ghdl" in build_txt) else "false"
           need_fusesoc = "true" if "fusesoc" in build_txt else "false"

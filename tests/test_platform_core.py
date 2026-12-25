@@ -1081,6 +1081,11 @@ class TestAntiCheatAndPRPolicy(unittest.TestCase):
         self.assertNotIn("x-access-token:${HIDDEN_BENCH_TOKEN}@", raw)
         self.assertNotIn("x-access-token:$HIDDEN_BENCH_TOKEN@", raw)
 
+        job_env = str(doc["jobs"]["gate-pr-core"].get("environment", ""))
+        self.assertIn("formal-leaderboard", job_env)
+        self.assertIn("pull_request", job_env)
+        self.assertIn("refs/heads/main", job_env)
+
         steps = doc["jobs"]["gate-pr-core"]["steps"]
         step_names = [s.get("name", "") for s in steps]
         probe_idx = next(
