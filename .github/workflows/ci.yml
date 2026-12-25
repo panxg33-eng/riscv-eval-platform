@@ -576,7 +576,7 @@ jobs:
 
       - name: Run deterministic random bus backpressure admission check (${{ matrix.core }})
         run: |
-          if ! grep -qE "sim_soc_base\.hpp|axi4_soc_base\.hpp|axi4_template/sim_main_|--mem-stall-seed" "cores/${TARGET_CORE}/adapter/"* 2>/dev/null; then
+          if [ ! -f "cores/${TARGET_CORE}/adapter/rtl_files.f" ] && ! grep -qE "sim_soc_base\.hpp|axi4_soc_base\.hpp|axi4_template/sim_main_|--mem-stall-seed" "cores/${TARGET_CORE}/adapter/"* 2>/dev/null; then
             echo "[INFO] ${TARGET_CORE} 未接入共享底座总线反压接口，跳过随机反压冒烟检查。"
             exit 0
           fi

@@ -59,6 +59,15 @@ if str(PLATFORM_DIR) not in sys.path:
     sys.path.insert(0, str(PLATFORM_DIR))
 
 from report import discover_default_input  # noqa: E402
+from sandbox import (  # noqa: E402
+    DEFAULT_SANDBOX_IMAGE,
+    SandboxConfig,
+    resolve_effective_docker_bin,
+    run_test_in_docker_sandbox,
+    sandbox_temp_base_dir,
+    validate_core_env,
+    verify_sandbox_ready,
+)
 from runner import (  # noqa: E402
     ST_FAIL_COMPILE,
     ST_FAIL_SIM,
@@ -736,6 +745,7 @@ def create_repro_bundle(
     mem_latency: int | None = None,
     mem_stall_seed: int | None = None,
     mem_stall_max: int | None = None,
+    sandbox_cfg: SandboxConfig | None = None,
 ) -> tuple[Path, Path | None, dict[str, Any]]:
     core_cfg = load_core_config(target.core)
     mapped = test_map.get(target.test_name)
@@ -837,21 +847,32 @@ def create_repro_bundle(
     work_tmp_dir: Path | None = None
 
     if rerun:
-        if os.name == "nt":
+        use_docker_sandbox = sandbox_cfg is not None and sandbox_cfg.mode == "docker"
+        if os.name == "nt" and not use_docker_sandbox:
             raise RuntimeError(
                 "在 Windows 宿主机下无法直接执行 Linux/WSL 仿真脚本；请在 Linux/WSL 使用 python3 运行，"
-                "或追加 --no-rerun 打包 build/ 下已有产物。"
+                "或追加 --sandbox docker / --no-rerun 打包 build/ 下已有产物。"
             )
-        work_tmp_dir = Path(tempfile.mkdtemp(prefix=f"repro_{core_cfg.name}_{target.test_name}_")).resolve()
+        safe_core_env = validate_core_env(core_cfg.env)
+        tmp_dir_parent = (
+            sandbox_temp_base_dir(resolve_effective_docker_bin(sandbox_cfg.docker_bin), REPO_ROOT)
+            if use_docker_sandbox and sandbox_cfg is not None
+            else None
+        )
+        work_tmp_dir = Path(
+            tempfile.mkdtemp(prefix=f"repro_{core_cfg.name}_{target.test_name}_", dir=tmp_dir_parent)
+        ).resolve()
         env = os.environ.copy()
         for stale_key in (
             "LOAD_DATA", "DUMP_MEM", "EXTRA_CFLAGS", "CM_ITERS", "EMBENCH_GSF",
             "WAVE", "WAVE_FILE", "MEM_LATENCY", "MEM_STALL_SEED", "MEM_STALL_MAX",
         ):
             env.pop(stale_key, None)
-        for ek, ev in core_cfg.env.items():
-            env[ek] = os.path.expanduser(os.path.expandvars(ev))
+        for ek, ev in safe_core_env.items():
+            env[ek] = ev
         env["OUT_ROOT"] = str(work_tmp_dir)
+        env["CORE_NAME"] = core_cfg.name
+        env["CORE_LOG_FILE"] = core_cfg.log_file
         env["WAVE"] = "1" if enable_wave else "0"
         if core_cfg.name == "ibex" or core_cfg.name.startswith("ibex_"):
             env["IBEX_TRACE"] = "1" if enable_wave else "0"
@@ -888,24 +909,49 @@ def create_repro_bundle(
             rerun_dump_path = work_tmp_dir / target.test_name / "run" / dump_filename
             env["DUMP_MEM"] = f"0x{int(chk_cfg['dump_addr']):08x}:{int(chk_cfg['dump_length'])}:{rerun_dump_path}"
 
-        cmd = ["bash", str(core_cfg.run_script), str(test_dir), str(max_cycles)]
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(REPO_ROOT),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                errors="replace",
+        if use_docker_sandbox:
+            assert sandbox_cfg is not None
+            sres = run_test_in_docker_sandbox(
+                cfg=sandbox_cfg,
+                repo_root=REPO_ROOT,
+                run_script=core_cfg.run_script,
+                test_dir=test_dir,
+                test_name=target.test_name,
+                scaled_cycles=max_cycles,
+                work_out_root=work_tmp_dir,
+                core_name=core_cfg.name,
+                core_env=core_cfg.env,
+                exec_env=env,
+                timeout_s=timeout_s,
             )
-            sim_rc = proc.returncode
-            sim_stdout_text = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-        except subprocess.TimeoutExpired as exc:
-            sim_rc = -1
-            repro_status = ST_TIMEOUT
-            repro_reason = f"wall timeout > {timeout_s:.0f}s"
-            sim_stdout_text = str(exc.stdout or "") + "\n" + str(exc.stderr or "")
+            sim_rc = sres.returncode
+            sim_stdout_text = (sres.stdout or "") + ("\n" + sres.stderr if sres.stderr else "")
+            if sres.timed_out:
+                sim_rc = -1
+                repro_status = ST_TIMEOUT
+                repro_reason = f"wall timeout > {timeout_s:.0f}s (sandbox)"
+            elif sres.violation_kind:
+                repro_status = ST_FAIL_SIM
+                repro_reason = (sres.violation_reason or sres.violation_kind)[:140]
+        else:
+            cmd = ["bash", str(core_cfg.run_script), str(test_dir), str(max_cycles)]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(REPO_ROOT),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s,
+                    errors="replace",
+                )
+                sim_rc = proc.returncode
+                sim_stdout_text = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+            except subprocess.TimeoutExpired as exc:
+                sim_rc = -1
+                repro_status = ST_TIMEOUT
+                repro_reason = f"wall timeout > {timeout_s:.0f}s"
+                sim_stdout_text = str(exc.stdout or "") + "\n" + str(exc.stderr or "")
         src_test_out = work_tmp_dir / target.test_name
     else:
         src_test_out = REPO_ROOT / "build" / core_cfg.name / target.test_name
@@ -1047,6 +1093,7 @@ def create_repro_bundle(
         "rel_dir": rel_dir,
         "max_cycles": max_cycles,
         "rerun_executed": rerun,
+        "sandbox": sandbox_cfg.to_dict() if sandbox_cfg is not None else {"mode": "none"},
         "wave_enabled": enable_wave,
         "wave_file": copied_wave_rel,
         "original_status": target.original_status,
@@ -1216,7 +1263,7 @@ def replay_bundle(bundle_path: Path, rebuild: bool, enable_wave: bool) -> int:
     return proc.returncode
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="RISC-V 评测平台失败用例一键复现打包与带波形重跑工具 (repro.py)"
     )
@@ -1262,7 +1309,47 @@ def main() -> int:
         action="store_true",
         help="配合 --replay 使用：从仓库源码重新编译并带波形重跑",
     )
-    args = ap.parse_args()
+    ap.add_argument(
+        "--sandbox",
+        choices=("none", "docker"),
+        default="none",
+        help="重跑执行隔离模式：none（仅限本地已审计核）或 docker（断网只读限额 Docker 沙箱，推荐用于第三方参赛核）",
+    )
+    ap.add_argument("--sandbox-image", default=DEFAULT_SANDBOX_IMAGE, help=f"Docker 沙箱镜像名（默认 {DEFAULT_SANDBOX_IMAGE}）")
+    ap.add_argument("--sandbox-cpus", type=float, default=2.0, help="Docker 沙箱单容器 CPU 配额（默认 2.0）")
+    ap.add_argument("--sandbox-memory", default="1g", help="Docker 沙箱单容器内存配额（默认 1g）")
+    ap.add_argument("--sandbox-pids", type=int, default=128, help="Docker 沙箱单容器 PID 上限（默认 128）")
+    ap.add_argument("--sandbox-fsize", default="128m", help="Docker 沙箱单文件体积上限（默认 128m）")
+    ap.add_argument("--sandbox-disk-mb", type=int, default=256, help="Docker 沙箱 /scratch 容量上限 MB（默认 256）")
+    ap.add_argument("--sandbox-tmpfs-mb", type=int, default=64, help="Docker 沙箱 /tmp 容量上限 MB（默认 64）")
+    args = ap.parse_args(argv)
+
+    sandbox_cfg = SandboxConfig(
+        mode=args.sandbox,
+        image=args.sandbox_image,
+        cpus=args.sandbox_cpus,
+        memory=args.sandbox_memory,
+        pids_limit=args.sandbox_pids,
+        fsize=args.sandbox_fsize,
+        tmpfs_mb=args.sandbox_tmpfs_mb,
+        disk_mb=args.sandbox_disk_mb,
+    )
+    try:
+        sandbox_cfg.validate()
+    except ValueError as exc:
+        print(f"[ERROR] Docker 沙箱参数非法: {exc}", file=sys.stderr)
+        return 1
+    if sandbox_cfg.mode == "docker" and not args.no_rerun and not args.list and args.replay is None:
+        sb_ok, sb_info = verify_sandbox_ready(sandbox_cfg)
+        if not sb_ok:
+            print(f"[ERROR] Docker 沙箱不可用: {sb_info}", file=sys.stderr)
+            return 1
+        print(
+            f"[INFO] repro Docker 沙箱隔离已启用 ({sb_info}): "
+            f"--network=none --read-only cpus={sandbox_cfg.cpus} mem={sandbox_cfg.normalized_memory}"
+        )
+    elif sandbox_cfg.mode == "none" and not args.no_rerun and not args.list and args.replay is None:
+        print("[INFO] repro 当前以本机直跑模式重跑（--sandbox none，仅建议用于已审计受信任核；第三方核请启用 --sandbox docker）。")
 
     if args.replay is not None:
         return replay_bundle(args.replay, rebuild=args.rebuild, enable_wave=args.wave)
@@ -1339,6 +1426,7 @@ def main() -> int:
                 mem_latency=args.mem_latency,
                 mem_stall_seed=args.mem_stall_seed,
                 mem_stall_max=args.mem_stall_max,
+                sandbox_cfg=sandbox_cfg,
             )
         except Exception as exc:
             print(f"[ERROR] 打包失败 ({t.core}/{t.test_name}): {exc}", file=sys.stderr)

@@ -128,6 +128,9 @@ ALLOWED_PASSTHROUGH_ENV_KEYS = (
     "EMBENCH_GSF",
     "IBEX_TRACE",
     "WAVE",
+    "PC_HIST",
+    "CORE_NAME",
+    "CORE_LOG_FILE",
     "MEM_LATENCY",
     "MEM_STALL_SEED",
     "MEM_STALL_MAX",
@@ -163,6 +166,8 @@ FORBIDDEN_CORE_ENV_KEYS = frozenset({
     "WAVE",
     "WAVE_FILE",
     "PC_HIST",
+    "CORE_NAME",
+    "CORE_LOG_FILE",
     "CC",
     "CXX",
     "CFLAGS",
@@ -600,14 +605,24 @@ def build_docker_test_cmd(
             mounts.append(_container_mount_arg(ibex_dir, "/ext_rtl/ibex", readonly=True, docker_bin=eff_docker_bin))
             container_env["IBEX_DIR"] = "/ext_rtl/ibex"
 
-    # 4) 白名单受控环境变量透传（移除 CC，并对 EXTRA_CFLAGS 做防注入校验）
+    # 4) 白名单受控环境变量透传（移除 CC，并对 EXTRA_CFLAGS / PC_HIST / CORE_NAME / CORE_LOG_FILE 做强约束）
     for k in ALLOWED_PASSTHROUGH_ENV_KEYS:
         val = exec_env.get(k)
         if val is not None and val != "":
             sval = str(val)
             if k == "EXTRA_CFLAGS":
                 sval = validate_extra_cflags(sval)
+            elif k == "PC_HIST":
+                if sval not in ("0", "1"):
+                    raise ValueError(f"安全红线：沙箱模式下 PC_HIST 仅允许 '0' 或 '1'，拒绝 '{sval}'")
+            elif k == "CORE_NAME":
+                if sval != core_name:
+                    raise ValueError(f"安全红线：CORE_NAME='{sval}' 与受控核名 '{core_name}' 不一致")
+            elif k == "CORE_LOG_FILE":
+                if not re.match(r"^[A-Za-z0-9_.-]+$", sval) or ".." in sval:
+                    raise ValueError(f"安全红线：非法 CORE_LOG_FILE='{sval}'")
             container_env[k] = sval
+    container_env.setdefault("CORE_NAME", core_name)
     for ck, cv in safe_core_env.items():
         container_env[ck] = cv
 
@@ -862,9 +877,17 @@ def build_sim_in_sandbox(
     eff_docker_bin = resolve_effective_docker_bin(cfg.docker_bin)
 
     core_yaml = repo_root / "cores" / core_name / "core.yaml"
+    rtl_filelist = repo_root / "cores" / core_name / "adapter" / "rtl_files.f"
     build_sh = repo_root / "cores" / core_name / "adapter" / "build_sim.sh"
-    if not core_yaml.is_file() or not build_sh.is_file():
-        return False, None, f"未找到 {core_name} 的 core.yaml 或 adapter/build_sim.sh"
+    platform_builder = repo_root / "cores" / "common" / "build_axi4_sim.sh"
+    if not core_yaml.is_file():
+        return False, None, f"未找到 {core_name} 的 core.yaml"
+    use_platform_builder = rtl_filelist.is_file() or not build_sh.is_file()
+    if use_platform_builder:
+        if not (rtl_filelist.is_file() and platform_builder.is_file()):
+            return False, None, f"未找到 {core_name} 的声明式 adapter/rtl_files.f 或平台构建脚本 build_axi4_sim.sh"
+    elif not build_sh.is_file():
+        return False, None, f"未找到 {core_name} 的 adapter/build_sim.sh"
 
     doc = yaml.safe_load(core_yaml.read_text(encoding="utf-8")) or {}
     src_cfg = doc.get("source") or {}
@@ -909,6 +932,20 @@ def build_sim_in_sandbox(
     ]
     if hasattr(os, "getuid") and hasattr(os, "getgid") and not _is_windows_docker_cli(eff_docker_bin):
         cmd.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
+    if use_platform_builder:
+        build_entry = [
+            "bash",
+            "/workspace/cores/common/build_axi4_sim.sh",
+            "--core",
+            core_name,
+            "--rtl-dir",
+            "/ext_rtl",
+            "--out-dir",
+            "/sim_out",
+        ]
+    else:
+        build_entry = ["bash", f"/workspace/cores/{core_name}/adapter/build_sim.sh"]
+
     cmd.extend([
         "-v", _container_mount_arg(repo_root, "/workspace", readonly=True, docker_bin=eff_docker_bin),
         "-v", _container_mount_arg(host_rtl, "/ext_rtl", readonly=True, docker_bin=eff_docker_bin),
@@ -917,8 +954,7 @@ def build_sim_in_sandbox(
         "-e", f"{local_env}=/ext_rtl",
         "-e", f"{build_dir_env}=/sim_out",
         cfg.image,
-        "bash",
-        f"/workspace/cores/{core_name}/adapter/build_sim.sh",
+        *build_entry,
     ])
 
     res = execute_docker_command(cmd, cname, eff_docker_bin, timeout_s=600.0)

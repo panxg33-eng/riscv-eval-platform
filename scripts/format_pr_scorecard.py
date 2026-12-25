@@ -21,9 +21,65 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import re
 import sys
 from pathlib import Path
 from typing import Any
+
+HIDDEN_ALIAS_RE = re.compile(r"^hidden_(?:perf|func)_\d{2,}$")
+
+
+def _safe_float_score(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < 0.0 or val > 1_000_000.0:
+        return None
+    return val
+
+
+def _build_hidden_alias_map(rows: list[dict[str, Any]], target_core: str) -> dict[str, str]:
+    perf_real: set[str] = set()
+    func_real: set[str] = set()
+    alias_map: dict[str, str] = {}
+    used_p: set[str] = set()
+    used_f: set[str] = set()
+    for r in rows:
+        tr = r.get(target_core) or {}
+        is_h = (
+            r.get("visibility") == "hidden"
+            or tr.get("visibility") == "hidden"
+            or str(tr.get("rel_dir", "")).startswith("<hidden>")
+        )
+        if not is_h:
+            continue
+        rn = str(r.get("name") or "")
+        if HIDDEN_ALIAS_RE.match(rn):
+            alias_map[rn] = rn
+            (used_p if rn.startswith("hidden_perf_") else used_f).add(rn)
+        elif r.get("suite") == "bench":
+            perf_real.add(rn)
+        else:
+            func_real.add(rn)
+    ip = 1
+    for rn in sorted(perf_real):
+        while f"hidden_perf_{ip:02d}" in used_p:
+            ip += 1
+        alias_map[rn] = f"hidden_perf_{ip:02d}"
+        used_p.add(alias_map[rn])
+        ip += 1
+    if_idx = 1
+    for rn in sorted(func_real):
+        while f"hidden_func_{if_idx:02d}" in used_f:
+            if_idx += 1
+        alias_map[rn] = f"hidden_func_{if_idx:02d}"
+        used_f.add(alias_map[rn])
+        if_idx += 1
+    return alias_map
 
 
 def rate_perf_score(score: float | None, status: str) -> str:
@@ -63,6 +119,7 @@ def render_scorecard(
     perf_rows = [r for r in rows if r.get("suite") == "bench"]
     func_rows = [r for r in rows if r.get("suite") != "bench"]
     has_hidden = bool(cmp_doc.get("has_hidden", False)) or any(r.get("visibility") == "hidden" for r in rows)
+    hidden_alias_map = _build_hidden_alias_map(rows, target_core)
 
     def _is_hidden_row(r: dict[str, Any], tr: dict[str, Any]) -> bool:
         return (
@@ -70,6 +127,10 @@ def render_scorecard(
             or tr.get("visibility") == "hidden"
             or str(tr.get("rel_dir", "")).startswith("<hidden>")
         )
+
+    def _public_name(r: dict[str, Any], tr: dict[str, Any]) -> str:
+        raw_n = str(r.get("name") or "")
+        return hidden_alias_map.get(raw_n, raw_n) if _is_hidden_row(r, tr) else raw_n
 
     def _safe_reason(r: dict[str, Any], tr: dict[str, Any]) -> str:
         st = tr.get("status", "")
@@ -82,7 +143,10 @@ def render_scorecard(
     if cert == "CERTIFIED":
         cert_badge = f"✅ **CERTIFIED（正式上榜 · 名次 #{target_lb.get('rank')}）**"
     elif cert == "DISQUALIFIED":
-        bad = target_lb.get("failed_func_tests") or target_lb.get("failed_perf_tests") or []
+        bad = [
+            hidden_alias_map.get(str(x), str(x))
+            for x in (target_lb.get("failed_func_tests") or target_lb.get("failed_perf_tests") or [])
+        ]
         bad_s = "、".join(f"`{x}`" for x in bad) if bad else "存在失败项"
         cert_badge = f"⚠️ **DISQUALIFIED（未过功能门禁·仅性能参考，失败项：{bad_s}）**"
     else:
@@ -225,9 +289,10 @@ def render_scorecard(
         ])
         scored_items: list[tuple[float, str]] = []
         for r in perf_rows:
-            name = r["name"]
             tr = r.get(target_core) or {}
             br = r.get(baseline) or {}
+            is_h = _is_hidden_row(r, tr)
+            name = _public_name(r, tr)
             t_st = tr.get("status", "UNKNOWN")
             t_cyc = f"{tr['cycles']:,}" if tr.get("cycles") is not None else "-"
             b_cyc = f"{br['cycles']:,}" if br.get("cycles") is not None else "-"
@@ -243,11 +308,14 @@ def render_scorecard(
                 sc_cell = "-"
             rating = rate_perf_score(item_sc, t_st)
             cm_cell = "-"
-            if tr.get("score") or br.get("score"):
-                ts = f"{float(tr['score']):.3f}" if tr.get("score") else "-"
-                bs = f"{float(br['score']):.3f}" if br.get("score") else "-"
-                cm_cell = f"**{ts}** (基线 {bs})"
-            name_lbl = f"`{name}` 🔒" if _is_hidden_row(r, tr) else f"`{name}`"
+            if not is_h:
+                t_sf = _safe_float_score(tr.get("score"))
+                b_sf = _safe_float_score(br.get("score"))
+                if t_sf is not None or b_sf is not None:
+                    ts = f"{t_sf:.3f}" if t_sf is not None else "-"
+                    bs = f"{b_sf:.3f}" if b_sf is not None else "-"
+                    cm_cell = f"**{ts}** (基线 {bs})"
+            name_lbl = f"`{name}` 🔒" if is_h else f"`{name}`"
             lines.append(
                 f"| {name_lbl} | {t_cyc} | {b_cyc} | {t_cpi} | {ratio_s} | {sc_cell} | {rating} | {cm_cell} |"
             )
@@ -281,7 +349,8 @@ def render_scorecard(
             for r in f_fail_rows:
                 tr = r.get(target_core) or {}
                 reason = _safe_reason(r, tr)
-                name_lbl = f"`{r['name']}` 🔒" if _is_hidden_row(r, tr) else f"`{r['name']}`"
+                pub_n = _public_name(r, tr)
+                name_lbl = f"`{pub_n}` 🔒" if _is_hidden_row(r, tr) else f"`{pub_n}`"
                 lines.append(f"- ❌ {name_lbl} (`{r['suite']}`): `{tr.get('status')}` — 得分 **`0 / 1`**（原因：`{reason}`）")
             lines.append("")
         else:
@@ -308,7 +377,8 @@ def render_scorecard(
             rt = (r.get("cycle_ratios") or {}).get(target_core)
             rt_s = f"{rt:.2f}x" if rt is not None else "-"
             reason = _safe_reason(r, tr)
-            name_lbl = f"`{r['name']}` 🔒" if _is_hidden_row(r, tr) else f"`{r['name']}`"
+            pub_n = _public_name(r, tr)
+            name_lbl = f"`{pub_n}` 🔒" if _is_hidden_row(r, tr) else f"`{pub_n}`"
             lines.append(f"| {name_lbl} | `{r['suite']}` | `{st}` | {sc_s} | {cyc} | {cpi} | {rt_s} | {reason} |")
         lines.extend(["", "</details>"])
 

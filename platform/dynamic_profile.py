@@ -51,6 +51,16 @@ PLATFORM_DIR = Path(__file__).resolve().parent
 if str(PLATFORM_DIR) not in sys.path:
     sys.path.insert(0, str(PLATFORM_DIR))
 
+from sandbox import (  # noqa: E402
+    DEFAULT_SANDBOX_IMAGE,
+    SandboxConfig,
+    resolve_effective_docker_bin,
+    run_test_in_docker_sandbox,
+    sandbox_temp_base_dir,
+    validate_core_env,
+    verify_sandbox_ready,
+)
+
 CATEGORY_ORDER: tuple[str, ...] = ("ALU", "LSU", "Branch", "MulDiv", "System", "Other")
 
 ALU_MNEMS: frozenset[str] = frozenset({
@@ -476,8 +486,9 @@ def _collect_one_test(
     timeout_s: float,
     *,
     include_hidden_names: bool = False,
+    sandbox_cfg: SandboxConfig | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """运行单个测试并采集其动态指令分布；隐藏测试全程在临时目录运行并即刻销毁产物。"""
+    """运行单个测试并采集其动态指令分布；隐藏测试全程在临时目录运行并即刻销毁产物（支持 Docker 沙箱隔离）。"""
     import runner  # noqa: PLC0415
 
     name = str(doc["name"])
@@ -487,6 +498,7 @@ def _collect_one_test(
     benchmark_tier = str(doc.get("benchmark_tier") or "shortened_sim")
     test_dir = yaml_path.parent.resolve()
     display_name = "<hidden>" if (is_hidden and not include_hidden_names) else name
+    use_docker_sandbox = sandbox_cfg is not None and sandbox_cfg.mode == "docker"
 
     requires = set(doc["isa"].get("requires", []))
     missing_isa = sorted(requires - core_cfg.isa_extensions)
@@ -500,10 +512,29 @@ def _collect_one_test(
             },
         )
 
+    try:
+        safe_core_env = validate_core_env(core_cfg.env)
+    except ValueError as exc:
+        return (
+            "failed",
+            {
+                "name": display_name,
+                "visibility": visibility,
+                "reason": "hidden test sim error (redacted)" if (is_hidden and not include_hidden_names) else str(exc)[:140],
+            },
+        )
+
     with contextlib.ExitStack() as stack:
         if is_hidden:
+            tmp_dir_parent = (
+                sandbox_temp_base_dir(resolve_effective_docker_bin(sandbox_cfg.docker_bin), REPO_ROOT)
+                if use_docker_sandbox and sandbox_cfg is not None
+                else None
+            )
             # 临时目录前缀不包含隐藏题名，避免 /tmp 目录列表泄漏
-            work_root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".dynprof_h_"))).resolve()
+            work_root = Path(
+                stack.enter_context(tempfile.TemporaryDirectory(prefix=".dynprof_h_", dir=tmp_dir_parent))
+            ).resolve()
         else:
             work_root = out_root.resolve()
         out_dir = work_root / name
@@ -511,9 +542,11 @@ def _collect_one_test(
         env = os.environ.copy()
         for stale in ("LOAD_DATA", "DUMP_MEM", "EXTRA_CFLAGS", "CM_ITERS", "EMBENCH_GSF", "WAVE", "WAVE_FILE", "MEM_LATENCY", "MEM_STALL_SEED", "MEM_STALL_MAX"):
             env.pop(stale, None)
-        for ek, ev in core_cfg.env.items():
-            env[ek] = os.path.expanduser(os.path.expandvars(ev))
+        for ek, ev in safe_core_env.items():
+            env[ek] = ev
         env["OUT_ROOT"] = str(work_root)
+        env["CORE_NAME"] = core_cfg.name
+        env["CORE_LOG_FILE"] = core_cfg.log_file
         env["ARCH"] = runner.resolve_effective_march(doc["isa"]["march"], core_cfg)
         env["OPT"] = str(doc["build"]["opt"])
         env["PC_HIST"] = "1"
@@ -568,34 +601,87 @@ def _collect_one_test(
             env["DUMP_MEM"] = f"0x{d_addr:08x}:{d_len}:{dump_path}"
 
         scaled_cycles = max(1, int(round(doc["run"]["max_cycles"] * core_cfg.cycle_scale)))
-        try:
-            proc = subprocess.run(
-                ["bash", str(core_cfg.run_script), str(test_dir), str(scaled_cycles)],
-                cwd=REPO_ROOT,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            return (
-                "failed",
-                {
-                    "name": display_name,
-                    "visibility": visibility,
-                    "reason": "hidden test timeout (redacted)" if (is_hidden and not include_hidden_names) else f"timeout after {timeout_s}s",
-                },
-            )
-        if proc.returncode != 0:
-            return (
-                "failed",
-                {
-                    "name": display_name,
-                    "visibility": visibility,
-                    "reason": "hidden test sim error (redacted)" if (is_hidden and not include_hidden_names) else f"exit code {proc.returncode}",
-                },
-            )
+        if use_docker_sandbox:
+            assert sandbox_cfg is not None
+            try:
+                sres = run_test_in_docker_sandbox(
+                    cfg=sandbox_cfg,
+                    repo_root=REPO_ROOT,
+                    run_script=core_cfg.run_script,
+                    test_dir=test_dir,
+                    test_name=name,
+                    scaled_cycles=scaled_cycles,
+                    work_out_root=work_root,
+                    core_name=core_cfg.name,
+                    core_env=core_cfg.env,
+                    exec_env=env,
+                    timeout_s=timeout_s,
+                )
+            except (FileNotFoundError, ValueError) as exc:
+                return (
+                    "failed",
+                    {
+                        "name": display_name,
+                        "visibility": visibility,
+                        "reason": "hidden test sim error (redacted)" if (is_hidden and not include_hidden_names) else str(exc)[:140],
+                    },
+                )
+            if sres.timed_out:
+                return (
+                    "failed",
+                    {
+                        "name": display_name,
+                        "visibility": visibility,
+                        "reason": "hidden test timeout (redacted)" if (is_hidden and not include_hidden_names) else f"timeout after {timeout_s}s (sandbox)",
+                    },
+                )
+            if sres.violation_kind:
+                return (
+                    "failed",
+                    {
+                        "name": display_name,
+                        "visibility": visibility,
+                        "reason": "hidden test sim error (redacted)" if (is_hidden and not include_hidden_names) else (sres.violation_reason or sres.violation_kind)[:140],
+                    },
+                )
+            if sres.returncode != 0:
+                return (
+                    "failed",
+                    {
+                        "name": display_name,
+                        "visibility": visibility,
+                        "reason": "hidden test sim error (redacted)" if (is_hidden and not include_hidden_names) else f"exit code {sres.returncode}",
+                    },
+                )
+        else:
+            try:
+                proc = subprocess.run(
+                    ["bash", str(core_cfg.run_script), str(test_dir), str(scaled_cycles)],
+                    cwd=REPO_ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                return (
+                    "failed",
+                    {
+                        "name": display_name,
+                        "visibility": visibility,
+                        "reason": "hidden test timeout (redacted)" if (is_hidden and not include_hidden_names) else f"timeout after {timeout_s}s",
+                    },
+                )
+            if proc.returncode != 0:
+                return (
+                    "failed",
+                    {
+                        "name": display_name,
+                        "visibility": visibility,
+                        "reason": "hidden test sim error (redacted)" if (is_hidden and not include_hidden_names) else f"exit code {proc.returncode}",
+                    },
+                )
 
         # 严格复核仿真未周期超时且功能校验 PASS，防止死循环/错误结果污染动态画像
         sim_stdout_path = run_dir / "sim_stdout.txt"
@@ -806,7 +892,7 @@ def render_markdown_report(payload: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="RISC-V 运行时动态指令执行画像引擎")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -829,8 +915,21 @@ def main() -> int:
     p_col.add_argument("--strict", action="store_true", help="存在失败用例、未匹配退休指令或 header 总数失配时返回退出码 2")
     p_col.add_argument("--json", type=Path, default=REPO_ROOT / "build" / "dynamic_profile.json", help="输出 JSON 路径")
     p_col.add_argument("--markdown", type=Path, default=None, help="可选：输出 Markdown 分布表路径")
+    p_col.add_argument(
+        "--sandbox",
+        choices=("none", "docker"),
+        default="none",
+        help="执行隔离模式：none（仅限本地已审计核）或 docker（断网只读限额 Docker 沙箱，推荐用于第三方参赛核）",
+    )
+    p_col.add_argument("--sandbox-image", default=DEFAULT_SANDBOX_IMAGE, help=f"Docker 沙箱镜像名（默认 {DEFAULT_SANDBOX_IMAGE}）")
+    p_col.add_argument("--sandbox-cpus", type=float, default=2.0, help="Docker 沙箱单容器 CPU 配额（默认 2.0）")
+    p_col.add_argument("--sandbox-memory", default="1g", help="Docker 沙箱单容器内存配额（默认 1g）")
+    p_col.add_argument("--sandbox-pids", type=int, default=128, help="Docker 沙箱单容器 PID 上限（默认 128）")
+    p_col.add_argument("--sandbox-fsize", default="128m", help="Docker 沙箱单文件体积上限（默认 128m）")
+    p_col.add_argument("--sandbox-disk-mb", type=int, default=256, help="Docker 沙箱 /scratch 容量上限 MB（默认 256）")
+    p_col.add_argument("--sandbox-tmpfs-mb", type=int, default=64, help="Docker 沙箱 /tmp 容量上限 MB（默认 64）")
 
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     if args.cmd == "analyze":
         if args.ibex_trace is not None:
@@ -872,9 +971,35 @@ def main() -> int:
         return 0
 
     if args.cmd == "collect":
-        if os.name == "nt":
-            print("[ERROR] collect 子命令需在 WSL/Linux 环境执行 Verilator 仿真（analyze 子命令可直接跨平台运行）。", file=sys.stderr)
+        sandbox_cfg = SandboxConfig(
+            mode=args.sandbox,
+            image=args.sandbox_image,
+            cpus=args.sandbox_cpus,
+            memory=args.sandbox_memory,
+            pids_limit=args.sandbox_pids,
+            fsize=args.sandbox_fsize,
+            tmpfs_mb=args.sandbox_tmpfs_mb,
+            disk_mb=args.sandbox_disk_mb,
+        )
+        try:
+            sandbox_cfg.validate()
+        except ValueError as exc:
+            print(f"[ERROR] Docker 沙箱参数非法: {exc}", file=sys.stderr)
             return 1
+        if sandbox_cfg.mode == "docker":
+            sb_ok, sb_info = verify_sandbox_ready(sandbox_cfg)
+            if not sb_ok:
+                print(f"[ERROR] Docker 沙箱不可用: {sb_info}", file=sys.stderr)
+                return 1
+            print(
+                f"[INFO] dynamic_profile Docker 沙箱隔离已启用 ({sb_info}): "
+                f"--network=none --read-only cpus={sandbox_cfg.cpus} mem={sandbox_cfg.normalized_memory}"
+            )
+        else:
+            if os.name == "nt":
+                print("[ERROR] collect 子命令需在 WSL/Linux 环境执行 Verilator 仿真（或使用 --sandbox docker；analyze 子命令可直接跨平台运行）。", file=sys.stderr)
+                return 1
+            print("[INFO] dynamic_profile 当前以本机直跑模式执行（--sandbox none，仅建议用于已审计受信任核；第三方核请启用 --sandbox docker）。")
         import runner  # noqa: PLC0415
 
         core_cfg = runner.load_core_config(args.core)
@@ -940,6 +1065,7 @@ def main() -> int:
                     out_root,
                     args.timeout,
                     include_hidden_names=args.include_hidden_names,
+                    sandbox_cfg=sandbox_cfg,
                 )
                 for yp, doc in selected
             ]

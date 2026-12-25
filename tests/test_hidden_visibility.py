@@ -110,7 +110,12 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
         self.assertTrue(cmp_json["has_hidden"])
         self.assertIn("公开分", md)
         self.assertIn("隐藏分", md)
-        self.assertIn("`hid_func_1` 🔒", md)
+        # 严格盲测脱敏：对外输出仅使用匿名代号 hidden_func_01 / hidden_perf_01，严禁暴露真实题名
+        self.assertIn("`hidden_func_01` 🔒", md)
+        dumped_cmp = json.dumps(cmp_json, ensure_ascii=False)
+        for real_name in ("hid_func_1", "hid_perf_1"):
+            self.assertNotIn(real_name, md)
+            self.assertNotIn(real_name, dumped_cmp)
 
         lb_map = {e["core"]: e for e in cmp_json["leaderboard"]}
         self.assertEqual(lb_map["ibex"]["public_pass_count"], 2)
@@ -409,9 +414,11 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
             runner.TestResult(name="hid_case_1", suite="custom", rel_dir="<hidden>/hid_case_1", status=runner.ST_FAIL_WRONG, reason="hidden test failed (details redacted)", cycles=350, instret=150, cpi=2.333, visibility="hidden"),
         ]
         _, cmp_json = runner.build_comparison_report([cfg_a, cfg_b], [res_a, res_b])
-        # 人为注入未脱敏字段验证 report.py 与 format_pr_scorecard.py 的防御性二次脱敏
+        # 人为注入未脱敏字段与真实题名，验证 report.py 与 format_pr_scorecard.py 的防御性二次盲测脱敏
         for row in cmp_json["rows"]:
-            if row["name"] == "hid_case_1":
+            if row.get("visibility") == "hidden":
+                row["name"] = "hid_case_1"
+                row["picorv32"]["name"] = "hid_case_1"
                 row["picorv32"]["reason"] = "LEAK_INJECTED_GOLDEN_778899"
                 row["picorv32"]["rel_dir"] = "/private/secret/hid_case_1"
 
@@ -422,16 +429,19 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
             html = report.render_html(payload)
             self.assertNotIn("LEAK_INJECTED_GOLDEN_778899", html)
             self.assertNotIn("/private/secret/hid_case_1", html)
+            self.assertNotIn("hid_case_1", html)
+            self.assertIn("hidden_func_01", html)
             self.assertIn("公开 / 隐藏测试分离与防作弊脱敏", html)
             self.assertIn("tbl-vis-pills", html)
             # 0-CDN 检查
             self.assertNotRegex(html, r'<(script|link)[^>]+https?://')
 
-            # PR Scorecard 双维展示与防泄漏
+            # PR Scorecard 双维展示与严格盲测脱敏防泄漏
             sc_md = format_pr_scorecard.render_scorecard(cmp_json, "picorv32")
             self.assertIn("公开集得分 (`Public`)", sc_md)
             self.assertIn("🔒 隐藏集得分 (`Hidden`)", sc_md)
-            self.assertIn("`hid_case_1` 🔒", sc_md)
+            self.assertIn("`hidden_func_01` 🔒", sc_md)
+            self.assertNotIn("hid_case_1", sc_md)
             self.assertNotIn("LEAK_INJECTED_GOLDEN_778899", sc_md)
 
             # validate_schema.py --dump 对隐藏 signature 用例严禁写 actual.sig 且脱敏报错
@@ -565,6 +575,56 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
             )
             self.assertEqual(res_pub.status, runner.ST_FAIL_SIM)
             self.assertIn("[ANTI_CHEAT]", res_pub.reason)
+
+    def test_strict_blind_anonymization_and_score_validation_across_outputs(self) -> None:
+        # 1) score 严格数值格式校验：允许合法有限十进制，拒绝科学计数法/NaN/Inf/超限/超高精度侧信道/非法文本
+        self.assertEqual(runner.validate_score_value("0.625"), "0.625")
+        self.assertEqual(runner.validate_score_value("2.5000"), "2.5")
+        self.assertEqual(runner.validate_score_value("0"), "0")
+        for bad_score in ("NaN", "inf", "-1.5", "1e308", "999999999", "0.1234567890123", "0.5;id", "abc"):
+            self.assertIsNone(runner.validate_score_value(bad_score), f"must reject score={bad_score!r}")
+
+        # 2) parse_log_metrics 拒绝非法 score
+        with tempfile.TemporaryDirectory(prefix="hidden_vis_score_") as tmp:
+            lp = Path(tmp) / "sim.log"
+            lp.write_text("SCORE: 1e308\nRESULT: PASS\n", encoding="utf-8")
+            doc = {
+                "check": {"mode": "uart_regex", "pass_regex": r"RESULT:\s*PASS"},
+                "metrics": {"score_regex": r"SCORE:\s*(\S+)"},
+            }
+            st, _, _, _, sc = runner.parse_log_metrics(doc, lp)
+            self.assertEqual(st, runner.ST_PASS)
+            self.assertIsNone(sc)
+
+            # 3) write_outputs / report.py(single) / compare / scorecard 全链路盲测匿名化 + 剥离隐藏 score
+            core_cfg = runner.load_core_config("picorv32")
+            raw_results = [
+                runner.TestResult(name="m_edge", suite="custom", rel_dir="bench/custom/m_edge", status=runner.ST_PASS, cycles=500, instret=100, cpi=5.0, visibility="public"),
+                runner.TestResult(name="secret_bench_alpha", suite="bench", rel_dir="<hidden>/secret_bench_alpha", status=runner.ST_PASS, cycles=12000, instret=3000, cpi=4.0, score="1.234", visibility="hidden"),
+                runner.TestResult(name="secret_bench_beta", suite="bench", rel_dir="<hidden>/secret_bench_beta", status=runner.ST_FAIL_WRONG, reason="RAW_EXP=0xdead", visibility="hidden"),
+            ]
+            j_path = Path(tmp) / "results.json"
+            c_path = Path(tmp) / "summary.csv"
+            m_path = Path(tmp) / "summary.md"
+            runner.write_outputs(raw_results, core_cfg, 1.0, j_path, c_path, m_path)
+
+            all_out = "\n".join([
+                j_path.read_text(encoding="utf-8"),
+                c_path.read_text(encoding="utf-8"),
+                m_path.read_text(encoding="utf-8"),
+            ])
+            self.assertIn("hidden_perf_01", all_out)
+            self.assertIn("hidden_perf_02", all_out)
+            for secret in ("secret_bench_alpha", "secret_bench_beta", "1.234", "RAW_EXP"):
+                self.assertNotIn(secret, all_out)
+
+            # 单核 report.py 也零泄漏
+            j_doc = json.loads(j_path.read_text(encoding="utf-8"))
+            payload_s = report.build_report_payload("single", j_doc, j_path, None)
+            html_s = report.render_html(payload_s)
+            self.assertIn("hidden_perf_01", html_s)
+            self.assertNotIn("secret_bench_alpha", html_s)
+            self.assertNotIn("secret_bench_beta", html_s)
 
 
 if __name__ == "__main__":

@@ -113,6 +113,8 @@ def _run_probe_once(
     for ek, ev in safe_core_env.items():
         env[ek] = ev
     env["OUT_ROOT"] = str(out_root)
+    env["CORE_NAME"] = core_cfg.name
+    env["CORE_LOG_FILE"] = core_cfg.log_file
     env["ARCH"] = "rv32i_zicsr"
     env["OPT"] = "O1"
     env["IBEX_TRACE"] = "0"

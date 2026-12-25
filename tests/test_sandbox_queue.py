@@ -39,8 +39,10 @@ for _p in (PLATFORM_DIR, SCRIPTS_DIR):
         sys.path.insert(0, str(_p))
 
 import detect_ci_targets as dct  # noqa: E402
+import dynamic_profile as dp  # noqa: E402
 import isa_probe  # noqa: E402
 import queue_worker as qw  # noqa: E402
+import repro  # noqa: E402
 import runner  # noqa: E402
 import sandbox as sb  # noqa: E402
 
@@ -885,6 +887,157 @@ class TestSandboxSecurityHardening(unittest.TestCase):
         finally:
             canary_path.unlink(missing_ok=True)
             (REPO_ROOT / "build" / f".ut_evil_probe_{os.getpid()}.sh").unlink(missing_ok=True)
+
+    def test_dynamic_profile_repro_and_declarative_builder_docker_sandbox_alignment(self) -> None:
+        import yaml  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory(prefix="sb_aux_") as td:
+            root = Path(td).resolve()
+            sim_file = root / "Vpicorv32_soc"
+            sim_file.write_bytes(b"\x7fELF")
+            out_root = root / "out"
+            out_root.mkdir()
+            sb_cfg = sb.SandboxConfig(mode="docker", image="riscv-eval-sandbox:test")
+
+            # 1) sandbox.py 校验 PC_HIST / CORE_NAME 透传安全约束，并拒绝从 core_env 注入
+            for bad_env in ({"PC_HIST": "1"}, {"CORE_NAME": "other"}, {"CORE_LOG_FILE": "../x"}):
+                with self.assertRaises(ValueError):
+                    sb.validate_core_env(bad_env)
+            with self.assertRaises(ValueError):
+                sb.build_docker_test_cmd(
+                    cfg=sb_cfg,
+                    repo_root=REPO_ROOT,
+                    run_script=REPO_ROOT / "flow" / "run_axi4_core.sh",
+                    test_dir=REPO_ROOT / "bench" / "custom" / "m_edge",
+                    test_name="m_edge",
+                    scaled_cycles=100000,
+                    work_out_root=out_root,
+                    core_name="picorv32",
+                    core_env={},
+                    exec_env={"PICORV32_SIM": str(sim_file), "PC_HIST": "/tmp/evil_path"},
+                )
+            cmd_ok, _ = sb.build_docker_test_cmd(
+                cfg=sb_cfg,
+                repo_root=REPO_ROOT,
+                run_script=REPO_ROOT / "flow" / "run_axi4_core.sh",
+                test_dir=REPO_ROOT / "bench" / "custom" / "m_edge",
+                test_name="m_edge",
+                scaled_cycles=100000,
+                work_out_root=out_root,
+                core_name="picorv32",
+                core_env={},
+                exec_env={
+                    "PICORV32_SIM": str(sim_file),
+                    "PC_HIST": "1",
+                    "CORE_NAME": "picorv32",
+                    "CORE_LOG_FILE": "picorv32_sim.log",
+                },
+            )
+            self.assertIn("PC_HIST=1", " ".join(cmd_ok))
+            self.assertIn("CORE_NAME=picorv32", " ".join(cmd_ok))
+            self.assertIn("CORE_LOG_FILE=picorv32_sim.log", " ".join(cmd_ok))
+
+            # 2) dynamic_profile._collect_one_test 在 --sandbox docker 下走容器且绝不回退宿主机 bash
+            m_yaml = REPO_ROOT / "bench" / "custom" / "m_edge" / "test.yaml"
+            m_doc = yaml.safe_load(m_yaml.read_text(encoding="utf-8"))
+            pico_cfg = runner.load_core_config("picorv32")
+            dp_calls: list[dict] = []
+
+            def fake_dp_sandbox(**kwargs):
+                dp_calls.append(kwargs)
+                return sb.SandboxExecResult(returncode=1, stdout="", stderr="mock sandbox fail")
+
+            with mock.patch("dynamic_profile.subprocess.run", side_effect=AssertionError("host bash must not run")), \
+                 mock.patch("dynamic_profile.run_test_in_docker_sandbox", side_effect=fake_dp_sandbox):
+                st_dp, _ = dp._collect_one_test(
+                    m_yaml, m_doc, pico_cfg, out_root, 30.0, sandbox_cfg=sb_cfg
+                )
+            self.assertEqual(st_dp, "failed")
+            self.assertEqual(len(dp_calls), 1)
+            self.assertEqual(dp_calls[0]["exec_env"].get("PC_HIST"), "1")
+            self.assertEqual(dp_calls[0]["exec_env"].get("CORE_NAME"), "picorv32")
+
+            # dynamic_profile 拒绝恶意 core_cfg.env
+            evil_cfg = copy.deepcopy(pico_cfg)
+            evil_cfg.env = {"IBEX_DIR": "/etc"}
+            st_evil, info_evil = dp._collect_one_test(m_yaml, m_doc, evil_cfg, out_root, 30.0, sandbox_cfg=None)
+            self.assertEqual(st_evil, "failed")
+            self.assertIn("安全红线", info_evil["reason"])
+
+            # 3) repro.create_repro_bundle 在 --sandbox docker 下走容器并写入 manifest.sandbox
+            test_map = repro.find_test_yaml_map(REPO_ROOT / "bench")
+            target = repro.ReproTarget(
+                core="picorv32",
+                test_name="m_edge",
+                suite="custom",
+                rel_dir="bench/custom/m_edge",
+                original_status=runner.ST_FAIL_WRONG,
+                original_reason="orig fail",
+            )
+            repro_calls: list[dict] = []
+
+            def fake_repro_sandbox(**kwargs):
+                repro_calls.append(kwargs)
+                return sb.SandboxExecResult(returncode=0, stdout="", stderr="")
+
+            with mock.patch("repro.resolve_effective_docker_bin", return_value="docker"), \
+                 mock.patch("repro.subprocess.run", side_effect=AssertionError("host bash must not run")), \
+                 mock.patch("repro.run_test_in_docker_sandbox", side_effect=fake_repro_sandbox), \
+                 mock.patch("repro.collect_git_info", return_value={"commit": "0" * 40, "dirty": False}), \
+                 mock.patch("repro.collect_toolchain_info", return_value={}):
+                _, _, manifest = repro.create_repro_bundle(
+                    target=target,
+                    test_map=test_map,
+                    out_parent=root / "repro_out",
+                    enable_wave=True,
+                    rerun=True,
+                    create_tar=False,
+                    timeout_s=30.0,
+                    sandbox_cfg=sb_cfg,
+                )
+            self.assertEqual(len(repro_calls), 1)
+            self.assertEqual(manifest["sandbox"]["mode"], "docker")
+            self.assertEqual(repro_calls[0]["exec_env"].get("CORE_NAME"), "picorv32")
+
+            # 4) build_sim_in_sandbox 对声明式 adapter/rtl_files.f 自动调度平台 build_axi4_sim.sh
+            fake_repo = root / "fake_repo"
+            (fake_repo / "cores" / "common").mkdir(parents=True)
+            (fake_repo / "cores" / "common" / "build_axi4_sim.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+            (fake_repo / "cores" / "decl_core" / "adapter").mkdir(parents=True)
+            (fake_repo / "cores" / "decl_core" / "adapter" / "rtl_files.f").write_text(
+                "adapter:decl_core_soc.sv\n", encoding="utf-8"
+            )
+            base_core_doc = yaml.safe_load((REPO_ROOT / "cores" / "picorv32" / "core.yaml").read_text(encoding="utf-8"))
+            base_core_doc["name"] = "decl_core"
+            base_core_doc["source"]["local_env"] = "DECL_CORE_DIR"
+            (fake_repo / "cores" / "decl_core" / "core.yaml").write_text(yaml.safe_dump(base_core_doc), encoding="utf-8")
+            rtl_dir = root / "rtl_src"
+            rtl_dir.mkdir()
+
+            captured_build_cmd: list[list[str]] = []
+
+            def fake_build_exec(cmd, cname, docker_bin, timeout_s):
+                captured_build_cmd.append(list(cmd))
+                out_bin = fake_repo / "build" / ".sandbox_sim" / "decl_core" / "Vdecl_core_soc"
+                out_bin.parent.mkdir(parents=True, exist_ok=True)
+                out_bin.write_bytes(b"\x7fELF")
+                return sb.SandboxExecResult(returncode=0, stdout="", stderr="")
+
+            with mock.patch("sandbox.verify_sandbox_ready", return_value=(True, "mock-docker")), \
+                 mock.patch("sandbox.resolve_effective_docker_bin", return_value="docker"), \
+                 mock.patch("sandbox.execute_docker_command", side_effect=fake_build_exec):
+                ok_b, sim_p, _ = sb.build_sim_in_sandbox(
+                    core_name="decl_core",
+                    cfg=sb_cfg,
+                    rtl_dir=rtl_dir,
+                    repo_root=fake_repo,
+                )
+            self.assertTrue(ok_b)
+            self.assertIsNotNone(sim_p)
+            self.assertEqual(len(captured_build_cmd), 1)
+            self.assertIn("/workspace/cores/common/build_axi4_sim.sh", captured_build_cmd[0])
+            self.assertIn("--core", captured_build_cmd[0])
+            self.assertIn("decl_core", captured_build_cmd[0])
 
 
 if __name__ == "__main__":

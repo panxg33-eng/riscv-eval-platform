@@ -435,14 +435,14 @@ class TestHistoryAntiCheatRedaction(unittest.TestCase):
             payload = history.build_history_report_payload(hist_path)
             assert payload is not None
 
-            # 确认隐藏测试状态回归被捕获（但不泄漏原因/期望值）
+            # 确认隐藏测试状态回归被捕获（严格盲测匿名化为 hidden_func_01，不泄漏真实题名与原因/期望值）
             pico_regs = diff_doc["test_diffs_by_core"]["picorv32"]["status_regressions"]
             self.assertEqual(len(pico_regs), 1)
-            self.assertEqual(pico_regs[0]["test"], "hid_func_1")
+            self.assertEqual(pico_regs[0]["test"], "hidden_func_01")
             self.assertEqual(pico_regs[0]["visibility"], "hidden")
-            self.assertIn("`hid_func_1` 🔒", diff_md)
+            self.assertIn("`hidden_func_01` 🔒", diff_md)
 
-            # 全量产物零敏感泄漏核验
+            # 全量产物零敏感泄漏核验（含真实隐藏题名）
             all_serialized = "\n".join([
                 hist_path.read_text(encoding="utf-8"),
                 json.dumps(diff_doc, ensure_ascii=False),
@@ -458,6 +458,8 @@ class TestHistoryAntiCheatRedaction(unittest.TestCase):
                 "golden.dat",
                 "TOP_SECRET_DO_NOT_PERSIST",
                 "history_ut_redact_secret_dir_",
+                "hid_func_1",
+                "hid_perf_1",
             ):
                 self.assertNotIn(forbidden, all_serialized)
 

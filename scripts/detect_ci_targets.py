@@ -38,6 +38,7 @@ SMOKE_TRIGGER_PREFIXES = (
 )
 SMOKE_TRIGGER_FILES = {
     "flow/run_picorv32.sh",
+    "flow/run_axi4_core.sh",
     "requirements.txt",
 }
 
@@ -158,7 +159,7 @@ def detect_ci_targets(
                 if m1 and m1.group(1) != "common":
                     found.add(m1.group(1))
                 m2 = re.match(r"^flow/run_([a-z0-9][a-z0-9_]*)\.sh$", norm)
-                if m2:
+                if m2 and m2.group(1) != "axi4_core":
                     found.add(m2.group(1))
             for c in sorted(found):
                 if c == "picorv32":
@@ -175,6 +176,7 @@ def detect_ci_targets(
     for core in candidates:
         yaml_path = repo_root / "cores" / core / "core.yaml"
         build_sh = repo_root / "cores" / core / "adapter" / "build_sim.sh"
+        rtl_flist = repo_root / "cores" / core / "adapter" / "rtl_files.f"
         if not yaml_path.is_file():
             notes.append(f"- `{core}`：缺少 `cores/{core}/core.yaml`，跳过云端仿真。")
             continue
@@ -185,8 +187,8 @@ def detect_ci_targets(
         upstream_url = upstream[0] if upstream else ""
 
         missing = []
-        if not build_sh.is_file():
-            missing.append(f"cores/{core}/adapter/build_sim.sh")
+        if not build_sh.is_file() and not rtl_flist.is_file():
+            missing.append(f"cores/{core}/adapter/rtl_files.f（或 build_sim.sh）")
         if not run_script_rel or not run_script.is_file():
             missing.append(run_script_rel or "sim.run_script")
         if not upstream_url.startswith(("http://", "https://")):
