@@ -21,6 +21,6 @@
 - [ ] 已在本地运行 `python3 platform/validate_schema.py cores/*/core.yaml platform/suites/*.yaml bench/*/*/test.yaml` 且全部通过
 - [ ] 确认本次变更**不包含**任何涉密工艺库 / EDA 文件（`.lib` / `.db` / `.gds` / `.lef` / `.spef` / `.sdf`）
 - [ ] 确认未提交构建与仿真产物（`build/`、`*.elf`、`*.vcd`、`*.fst`、`*.vvp`、`*.log`）
-- [ ] 若涉及第三方/自研新核，确认**未拷贝整份第三方开源 RTL 入库**，已在 `core.yaml`（含真实 ISA/特权模式与 `microarch.cache`）和 `THIRD_PARTY_NOTICES.md` 锁定上游来源，通过 `platform/isa_probe.py` 硬件核验，且 `flow/run_<核名>.sh` 完整支持全量 60 项测试（含 `riscv_benchmarks`）与随机总线反压冒烟（`--mem-stall-seed 42`）
+- [ ] 若涉及第三方/自研新核，确认**未拷贝整份第三方开源 RTL 入库**，采用纯声明式 `adapter/rtl_files.f` + `sim.run_script: flow/run_axi4_core.sh`（未提交任何自定义 `.sh`/`.cpp` 宿主机脚本），已在 `core.yaml`（含真实 ISA/特权模式、`microarch.cache` 与标准 6 项 `memory_map`）和 `THIRD_PARTY_NOTICES.md` 锁定上游 40 位 Commit SHA，且通过 `scripts/check_pr_policy.py`、`platform/isa_probe.py`、公开 28 项 L1 功能库（`platform/suites/full.yaml`）与随机总线反压冒烟（`--mem-stall-seed 42`）
 - [ ] 若涉及 `bench/coremark/src/`、`bench/embench_iot/`、`bench/riscv_tests/`、`bench/riscv_benchmarks/`，确认未改动官方上游核心源码
 - [ ] 已对照 `CONTRIBUTING.md` 检查分支命名、Commit 规范，且未直接向 `main` 推送
