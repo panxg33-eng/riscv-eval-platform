@@ -1,0 +1,112 @@
+# ==============================================================================
+# RISC-V 自动化评测与打榜平台 — 固化工具链与安全隔离镜像
+#
+# 构建方式（仓库根目录）：
+#   docker build -f docker/Dockerfile.eval -t riscv-eval-sandbox:latest .
+#   # 可选：启用 GHDL（用于 NEORV32 VHDL 综合）或国内镜像源
+#   docker build -f docker/Dockerfile.eval \
+#     --build-arg INSTALL_GHDL=1 \
+#     --build-arg APT_MIRROR=mirrors.tuna.tsinghua.edu.cn \
+#     -t riscv-eval-sandbox:latest .
+#
+# 安全设计原则：
+#   1. 仅内置纯开源交叉编译与 Verilator 仿真工具链，严禁包含任何商业 EDA/PDK；
+#   2. 默认以非特权用户 evaluser (UID/GID 可配) 运行；
+#   3. 配合 platform/runner.py --sandbox docker 运行时强加：
+#      --network=none / --read-only / --cap-drop=ALL / no-new-privileges /
+#      --cpus / --memory + --memory-swap / --pids-limit / --ulimit fsize /
+#      size-bounded --tmpfs (/tmp, /scratch)。
+# ==============================================================================
+
+ARG BASE_IMAGE=ubuntu:24.04
+FROM ${BASE_IMAGE}
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG INSTALL_GHDL=0
+ARG APT_MIRROR=""
+ARG EVAL_UID=1000
+ARG EVAL_GID=1000
+
+LABEL org.opencontainers.image.title="riscv-eval-sandbox" \
+      org.opencontainers.image.description="Isolated RISC-V cross-compilation and Verilator simulation sandbox for riscv-eval-platform" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.source="https://github.com/panxg33-eng/riscv-eval-platform"
+
+# 可选切换 APT 镜像源（默认保留 Ubuntu 官方源，保证 GitHub Actions 与全球环境一致）
+RUN set -eux; \
+    if [ -n "${APT_MIRROR}" ]; then \
+      for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do \
+        [ -f "$f" ] && sed -i "s|archive.ubuntu.com|${APT_MIRROR}|g; s|security.ubuntu.com|${APT_MIRROR}|g" "$f"; \
+      done; \
+    fi; \
+    apt-get -o Acquire::Retries=5 update; \
+    apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+      bash \
+      binutils-riscv64-unknown-elf \
+      ca-certificates \
+      coreutils \
+      file \
+      findutils \
+      g++ \
+      gcc-riscv64-unknown-elf \
+      git \
+      make \
+      python3 \
+      python3-jsonschema \
+      python3-yaml \
+      srecord \
+      verilator; \
+    if [ "${INSTALL_GHDL}" = "1" ]; then \
+      apt-get -o Acquire::Retries=5 install -y --no-install-recommends ghdl; \
+    fi; \
+    rm -rf /var/lib/apt/lists/*
+
+# 创建非特权评测用户 evaluser（兼容 Ubuntu 24.04 预置 UID/GID=1000 的 ubuntu 用户）
+RUN set -eux; \
+    existing_user="$(getent passwd "${EVAL_UID}" | cut -d: -f1 || true)"; \
+    if [ -n "${existing_user}" ] && [ "${existing_user}" != "evaluser" ]; then \
+      userdel -r "${existing_user}" 2>/dev/null || userdel "${existing_user}"; \
+    fi; \
+    existing_group="$(getent group "${EVAL_GID}" | cut -d: -f1 || true)"; \
+    if [ -z "${existing_group}" ]; then \
+      groupadd -g "${EVAL_GID}" evaluser; \
+      grp_name="evaluser"; \
+    else \
+      grp_name="${existing_group}"; \
+    fi; \
+    if ! id -u evaluser >/dev/null 2>&1; then \
+      useradd -m -u "${EVAL_UID}" -g "${grp_name}" -s /bin/bash evaluser; \
+    fi; \
+    mkdir -p /workspace /out /scratch /sim /bench_ext /ext_rtl; \
+    chown -R "${EVAL_UID}:${EVAL_GID}" /out /scratch
+
+# 内置工具链版本自检脚本（用于镜像健康检查与溯源元数据采集）
+RUN cat <<'EOF' > /usr/local/bin/eval-env-info
+#!/usr/bin/env bash
+set -euo pipefail
+echo "=== riscv-eval-sandbox Toolchain Manifest ==="
+echo "user      : $(id -un 2>/dev/null || id -u) (uid=$(id -u), gid=$(id -g))"
+echo "os        : $(. /etc/os-release && echo "${PRETTY_NAME}")"
+echo "riscv-gcc : $(riscv64-unknown-elf-gcc --version | head -n 1)"
+echo "verilator : $(verilator --version | head -n 1)"
+echo "g++       : $(g++ --version | head -n 1)"
+echo "python3   : $(python3 --version)"
+echo "srec_cat  : $(srec_cat -version 2>&1 | head -n 1 || echo unavailable)"
+if command -v ghdl >/dev/null 2>&1; then
+  echo "ghdl      : $(ghdl --version | head -n 1)"
+else
+  echo "ghdl      : not installed (rebuild with --build-arg INSTALL_GHDL=1 if needed)"
+fi
+python3 -c "import importlib.metadata as m, yaml; print(f'py-deps   : pyyaml={yaml.__version__}, jsonschema={m.version(\"jsonschema\")}')"
+EOF
+RUN chmod 0755 /usr/local/bin/eval-env-info
+
+ENV LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PYTHONUNBUFFERED=1 \
+    RISCV_EVAL_IN_SANDBOX=1
+
+WORKDIR /workspace
+USER evaluser
+
+CMD ["/usr/local/bin/eval-env-info"]

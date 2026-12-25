@@ -1,0 +1,24 @@
+schema_version: 1
+name: mem_align
+suite: custom
+description: 字节/半字访存专项（符号/零扩展、小端排布、子字存储不破坏邻居）
+source:
+  files: [mem_align.c]
+isa:
+  march: rv32imc_zicsr
+  mabi: ilp32
+  requires: [I]
+build:
+  opt: O2
+run:
+  max_cycles: 2000000
+check:
+  mode: uart_regex
+  pass_regex: '^RESULT: PASS$'
+  fail_regex: '^(RESULT: FAIL|CHECK_FAIL)'
+metrics:
+  cycles_regex: '^CYCLES=([0-9A-Fa-f]+)$'
+  instret_regex: '^INSTRET=([0-9A-Fa-f]+)$'
+coverage:
+  instructions: [lb, lbu, lh, lhu, lw, sb, sh, sw]
+  dimensions: [load_store, corner_case]

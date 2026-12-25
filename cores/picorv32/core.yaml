@@ -1,0 +1,59 @@
+schema_version: 1
+name: picorv32
+display_name: "YosysHQ PicoRV32 (RV32IMC)"
+description: "YosysHQ 开源极简多周期状态机 RISC-V 处理器（RV32IMC 高性能参数组合，经官方 picorv32_axi 接入平台统一 AXI4 Slave 仿真底座 axi4_soc_base.hpp，作为本地与 CI 的标准冒烟测试核），无标准 M-mode 特权 CSR，仅提供只读 rdcycle/rdinstr 计数器。"
+microarch:
+  architecture: "multi-cycle FSM (picorv32_axi -> unified AXI4 base, 3-5 CPI typical)"
+  language: Verilog
+  bus_protocol: axi4_lite
+  params:
+    TOP_MODULE: "picorv32_axi"
+    ENABLE_COUNTERS: 1
+    ENABLE_COUNTERS64: 1
+    ENABLE_REGS_16_31: 1
+    ENABLE_REGS_DUALPORT: 1
+    BARREL_SHIFTER: 1
+    TWO_STAGE_SHIFT: 1
+    COMPRESSED_ISA: 1
+    ENABLE_MUL: 1
+    ENABLE_FAST_MUL: 1
+    ENABLE_DIV: 1
+    CATCH_MISALIGN: 1
+    CATCH_ILLINSN: 1
+  cache:
+    has_cache: false
+    icache_kb: 0
+    dcache_kb: 0
+    policy: none
+    label: "无 Cache"
+source:
+  upstream: "https://github.com/YosysHQ/picorv32"
+  commit: "ef203c2b0a3fb793280f5114941416c425c5b461"
+  license: ISC
+  local_env: PICORV32_DIR
+  default_local_dir: "../_picorv32_local"
+isa:
+  xlen: 32
+  default_march: rv32imc_zicsr
+  mabi: ilp32
+  extensions: [I, M, C, Zicntr]
+  priv_modes: []
+memory_map:
+  ram_base: 0x00100000
+  ram_size: 0x00100000
+  entry: 0x00100080
+  uart_out: 0x00020000
+  halt_addr: 0x00020008
+  timer_base: 0x00030000
+sim:
+  backend: verilator
+  run_script: flow/run_picorv32.sh
+  log_file: picorv32_sim.log
+  timeout_regex: 'Simulation timeout of \d+ cycles reached'
+  cycle_scale: 1
+metrics_support:
+  cycles_source: mmio_timer
+  instret_source: rdinstr
+provenance:
+  submission_mode: open_upstream_pinned
+  attestation_status: verified_ci

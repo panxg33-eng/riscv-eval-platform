@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/riscv-eval-platform/suite.schema.json",
+  "title": "RISC-V 评测平台 · 声明式测试组合描述 (platform/suites/*.yaml)",
+  "description": "定义一组面向特定评测目标（冒烟 / 功能合规 / 性能评测 / 纯 RV32I 兼容 / 全量回归）的可复用测试用例组合，由 platform/validate_schema.py 校验并供 platform/runner.py --suite-file 调度。",
+  "type": "object",
+  "required": ["schema_version", "name", "display_name", "category", "description", "selection"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "const": 1 },
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_]*$",
+      "description": "组合唯一标识，建议与文件名一致（如 smoke / func / perf / rv32i / full）"
+    },
+    "display_name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "用于终端摘要、Markdown 与 HTML 报告展示的中文/英文名称"
+    },
+    "category": {
+      "enum": ["smoke", "functional", "performance", "compatibility", "full", "custom"],
+      "description": "组合定位：smoke=快速冒烟 / functional=功能合规 / performance=性能评测 / compatibility=指令集子集兼容 / full=全量回归 / custom=自定义"
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1,
+      "description": "组合设计目的、覆盖范围与适用场景说明"
+    },
+    "dimensions": {
+      "type": "array",
+      "minItems": 1,
+      "description": "可选：该组合覆盖的核心微架构或性能评估维度及其代表用例（便于报告展示与论文溯源）",
+      "items": {
+        "type": "object",
+        "required": ["id", "label", "description"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_]*$"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1
+          },
+          "tests": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_]*$" },
+            "minItems": 1,
+            "uniqueItems": true
+          }
+        }
+      }
+    },
+    "selection": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "声明式用例选择规则：先取 include_suites 与 include_tests 并集（若二者均省略则从全仓出发），再剔除 exclude_tests，并按 isa_subset / filter_regex 过滤。",
+      "anyOf": [
+        { "required": ["include_suites"] },
+        { "required": ["include_tests"] },
+        { "required": ["isa_subset"] },
+        { "required": ["filter_regex"] }
+      ],
+      "properties": {
+        "include_suites": {
+          "type": "array",
+          "items": { "enum": ["isa", "bench", "custom", "smoke"] },
+          "minItems": 1,
+          "uniqueItems": true,
+          "description": "按 test.yaml 的 suite 层级批量纳入"
+        },
+        "include_tests": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_]*$" },
+          "minItems": 1,
+          "uniqueItems": true,
+          "description": "按 test.yaml 的 name 精确纳入"
+        },
+        "exclude_tests": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_]*$" },
+          "minItems": 1,
+          "uniqueItems": true,
+          "description": "从候选中显式排除的程序名"
+        },
+        "isa_subset": {
+          "type": "array",
+          "items": { "enum": ["I", "M", "C", "B", "Zicsr"] },
+          "minItems": 1,
+          "uniqueItems": true,
+          "description": "仅保留 isa.requires 为该扩展集合子集的测试（例如 [I] 表示纯 RV32I 零依赖子集）"
+        },
+        "filter_regex": {
+          "type": "string",
+          "minLength": 1,
+          "description": "可选正则表达式（按程序名或相对目录进一步筛选）"
+        }
+      }
+    },
+    "expect": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "可选：组合选中数量的防漂移断言，增删 bench/ 测试时可即时发现偏离",
+      "properties": {
+        "exact_tests": { "type": "integer", "minimum": 1 },
+        "min_tests": { "type": "integer", "minimum": 1 },
+        "max_tests": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "defaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "可选：该组合推荐的默认执行参数与门禁角色",
+      "properties": {
+        "timeout_s": { "type": "number", "exclusiveMinimum": 0 },
+        "estimated_wall_s": { "type": "number", "exclusiveMinimum": 0 },
+        "gate_role": { "enum": ["none", "functional", "performance", "mixed"] }
+      }
+    }
+  }
+}

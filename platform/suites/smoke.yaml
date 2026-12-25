@@ -1,0 +1,28 @@
+schema_version: 1
+name: smoke
+display_name: "快速冒烟组合 (Public L1 Smoke · 6 项)"
+category: smoke
+description: "横跨公开 L1 指令合规 (isa) 与 L1 自编微架构专项 (custom) 的 6 项秒级纯功能冒烟集，零 Zicsr 依赖、统一 MMIO 计时，用于公开 PR 门禁、新核首次接入自检与改动后快速回归；29 项性能基准已迁入主仓外私有隐藏集，按需通过 --extra-bench-dir 挂载。"
+dimensions:
+  - id: isa_basic
+    label: "基础 ISA 与硬件乘除"
+    description: "覆盖 RV32I 基础算术与 RV32M 乘法核心路径，快速验证取指/译码/写回与乘除法器连通性。"
+    tests: [rv32ui_add, rv32um_mul]
+  - id: microarch_corner
+    label: "L1 微架构冒险与访存对齐"
+    description: "快速探查数据/load-use/控制冒险、乘除边界（除零与 INT_MIN/-1）、分支模式及字节/半字对齐访存。"
+    tests: [m_edge, hazard_chain, branch_stress, mem_align]
+selection:
+  include_tests:
+    - rv32ui_add
+    - rv32um_mul
+    - m_edge
+    - hazard_chain
+    - branch_stress
+    - mem_align
+expect:
+  exact_tests: 6
+defaults:
+  timeout_s: 60
+  estimated_wall_s: 4
+  gate_role: functional

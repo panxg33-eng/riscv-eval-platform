@@ -1,0 +1,12 @@
+# Platform core infrastructure, benchmark suites, schemas, CI workflows, and history ledgers
+# require explicit platform maintainer review before merging.
+*                       @panxg33-eng
+/.github/               @panxg33-eng
+/platform/              @panxg33-eng
+/cores/common/          @panxg33-eng
+/cores/picorv32/        @panxg33-eng
+/bench/                 @panxg33-eng
+/docker/                @panxg33-eng
+/scripts/               @panxg33-eng
+/history/               @panxg33-eng
+/tests/                 @panxg33-eng

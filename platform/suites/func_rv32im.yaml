@@ -1,0 +1,31 @@
+schema_version: 1
+name: func_rv32im
+display_name: "RV32IM 标准榜功能门禁组合 (L1 IM · 27 项)"
+category: functional
+description: "面向带 IM 扩展的 RV32IM 标准榜专用功能准入集：在 RV32I 18 项基础上必测全部 9 项 M 扩展乘除合规测试（8 项 rv32um + m_edge 除零/溢出边界），共 27 项，编译期按 -march=rv32im 禁用 C 扩展压缩指令，RV32IM 核零 SKIP 全量校验。"
+dimensions:
+  - id: isa_rv32i
+    label: "RV32I 基础指令合规 (11 项)"
+    description: "11 项精选 rv32ui 用户态官方合规测试。"
+    tests: [rv32ui_add, rv32ui_and, rv32ui_bltu, rv32ui_jalr, rv32ui_ld_st, rv32ui_slti, rv32ui_sltiu, rv32ui_sra, rv32ui_srl, rv32ui_xor, rv32ui_xori]
+  - id: isa_rv32m
+    label: "RV32M 硬件乘除合规 (8 项)"
+    description: "全部 8 项 rv32um 官方乘除取余单测。"
+    tests: [rv32um_div, rv32um_divu, rv32um_mul, rv32um_mulh, rv32um_mulhsu, rv32um_mulhu, rv32um_rem, rv32um_remu]
+  - id: custom_rv32im
+    label: "L1 微架构冒险、乘除边界与内存校验专项 (8 项)"
+    description: "全部 8 项 L1 自编专项（含 m_edge 硬件除零与 INT_MIN/-1 边界）。"
+    tests: [m_edge, hazard_chain, branch_stress, mem_align, jump_link, shift_cmp, mem_io_checksum, sig_stream]
+selection:
+  include_suites:
+    - isa
+    - custom
+  isa_subset:
+    - I
+    - M
+expect:
+  exact_tests: 27
+defaults:
+  timeout_s: 90
+  estimated_wall_s: 7
+  gate_role: functional

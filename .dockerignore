@@ -1,0 +1,21 @@
+# Docker 构建上下文过滤：避免把宿主机构建缓存、Git 历史与临时输出打入上下文
+.git/
+.gitignore
+build/
+**/build/
+out/
+runs/
+repro_out/
+__pycache__/
+**/__pycache__/
+*.pyc
+*.vcd
+*.fst
+*.elf
+*.bin
+*.hex
+*.dis
+*.o
+*.log
+.venv/
+venv/

@@ -1,0 +1,32 @@
+schema_version: 1
+name: func
+display_name: "功能合规组合 (L1 Functional · 28 项)"
+category: functional
+description: "统一标准榜纯用户态 L1 核心功能测试集（共 28 项：11 项 rv32ui + 8 项 rv32um + 1 项 rv32uc_rvc + 8 项自编微架构与内存校验专项），零 Zicsr 依赖，专门承担被测核功能正确性准入硬门禁（纯 RV32I 核自动运行 18 项，RV32IM 核运行 27 项，RV32IMC 核全量运行 28 项）。"
+dimensions:
+  - id: isa_rv32i
+    label: "RV32I 基础指令合规 (11 项)"
+    description: "11 项精选 rv32ui 用户态官方合规测试，覆盖算术逻辑、移位比较、跳转分支与对齐访存。"
+    tests: [rv32ui_add, rv32ui_and, rv32ui_bltu, rv32ui_jalr, rv32ui_ld_st, rv32ui_slti, rv32ui_sltiu, rv32ui_sra, rv32ui_srl, rv32ui_xor, rv32ui_xori]
+  - id: isa_rv32m
+    label: "RV32M 硬件乘除合规 (8 项 · 无 M 自动 SKIP)"
+    description: "全部 8 项 rv32um 官方合规测试，完整覆盖 mul/mulh/mulhsu/mulhu/div/divu/rem/remu。"
+    tests: [rv32um_div, rv32um_divu, rv32um_mul, rv32um_mulh, rv32um_mulhsu, rv32um_mulhu, rv32um_rem, rv32um_remu]
+  - id: isa_rv32c
+    label: "RV32C 压缩指令合规 (1 项 · 无 C 自动 SKIP)"
+    description: "官方 riscv-tests rv32uc_rvc 专项单测，覆盖 25 条 c.* 16 位压缩指令与跨 4KB 页边界非对齐 32 位取指。"
+    tests: [rv32uc_rvc]
+  - id: custom_microarch_edge
+    label: "自编 L1 微架构冒险与内存校验专项 (8 项)"
+    description: "8 项无特权裸机专项：乘除边界（无 M 自动 SKIP）、前递/load-use 冒险链、4 种分支模式、子字访存、跳转链接、移位比较，以及外部输入加载与内存结果区/签名比对。"
+    tests: [m_edge, hazard_chain, branch_stress, mem_align, jump_link, shift_cmp, mem_io_checksum, sig_stream]
+selection:
+  include_suites:
+    - isa
+    - custom
+expect:
+  exact_tests: 28
+defaults:
+  timeout_s: 90
+  estimated_wall_s: 7
+  gate_role: functional

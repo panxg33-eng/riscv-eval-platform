@@ -1,0 +1,706 @@
+#!/usr/bin/env python3
+"""tests/test_platform_core.py -- 平台核心纯 Python 逻辑回归单元测试（零外部依赖，stdlib unittest）
+
+覆盖模块与关键契约：
+  1. scripts/detect_ci_targets.py: PR 路径过滤（need_smoke）、纯新核 PR 跳过重复冒烟、
+     混合改动双触发、workflow_dispatch 单核触发与 git diff 失败安全回退；
+  2. platform/runner.py: 总线停顿/微架构计数器解析（parse_sim_microarch_counters）、
+     向后兼容反序列化（_deserialize_result）、标准分榜 ISA 归类（RV32I/RV32IM/RV32IMC）、
+     effective -march 过滤（含 _z* 剥离）与功能合规双轨认证（evaluate_certification）；
+  3. platform/repro.py: 通用共享底座核（含 vexriscv 与未来新核）及 ibex 变体的 repro.sh 生成、
+     MEM_LATENCY / MEM_STALL_SEED / MEM_STALL_MAX 与 -DBENCH_NO_CSR 透传、--wave/--no-wave CLI 约定；
+  4. platform/schemas/core.schema.json: 40 位完整 Git SHA 硬约束（正反例）。
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+from jsonschema import Draft202012Validator
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PLATFORM_DIR = REPO_ROOT / "platform"
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+
+for p in (str(PLATFORM_DIR), str(SCRIPTS_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import detect_ci_targets as ci_detect  # noqa: E402
+import format_pr_scorecard as pr_scorecard  # noqa: E402
+import provenance  # noqa: E402
+import repro  # noqa: E402
+import runner  # noqa: E402
+
+
+class TestCIDetectTargets(unittest.TestCase):
+    """验证 gate-rtl-smoke 按路径按需触发与 PR 新核检测。"""
+
+    @staticmethod
+    def _make_mock_repo(root: Path, cores: list[str]) -> Path:
+        """在临时目录构造标准 AXI4 新核骨架，解耦对仓库内具体已入库核的依赖。"""
+        for core in cores:
+            cdir = root / "cores" / core
+            (cdir / "adapter").mkdir(parents=True, exist_ok=True)
+            (root / "flow").mkdir(parents=True, exist_ok=True)
+            (cdir / "core.yaml").write_text(
+                f"schema_version: 1\nname: {core}\n"
+                f"source:\n  upstream: https://github.com/example/{core}\n"
+                f"  commit: {'a' * 40}\n  license: MIT\n"
+                f"sim:\n  run_script: flow/run_{core}.sh\n",
+                encoding="utf-8",
+            )
+            (cdir / "adapter" / "build_sim.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+            (root / "flow" / f"run_{core}.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        return root
+
+    def test_push_always_runs_smoke(self) -> None:
+        res = ci_detect.detect_ci_targets(REPO_ROOT, event="push")
+        self.assertTrue(res["need_smoke"])
+        self.assertFalse(res["has_cores"])
+
+    def test_workflow_dispatch_empty_or_picorv32_runs_smoke(self) -> None:
+        res_empty = ci_detect.detect_ci_targets(REPO_ROOT, event="workflow_dispatch", manual_core="")
+        self.assertTrue(res_empty["need_smoke"])
+        self.assertFalse(res_empty["has_cores"])
+
+        res_pico = ci_detect.detect_ci_targets(REPO_ROOT, event="workflow_dispatch", manual_core="picorv32")
+        self.assertTrue(res_pico["need_smoke"])
+        self.assertFalse(res_pico["has_cores"])
+
+    def test_workflow_dispatch_other_core_skips_smoke(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ci_detect_wd_") as td:
+            mock_repo = self._make_mock_repo(Path(td), ["demo_axi4"])
+            res = ci_detect.detect_ci_targets(mock_repo, event="workflow_dispatch", manual_core="demo_axi4")
+            self.assertFalse(res["need_smoke"])
+            self.assertTrue(res["has_cores"])
+            self.assertEqual(res["runnable_cores"], ["demo_axi4"])
+
+    def test_pr_platform_change_triggers_smoke(self) -> None:
+        res = ci_detect.detect_ci_targets(
+            REPO_ROOT,
+            event="pull_request",
+            changed_files=["platform/runner.py", "README.md"],
+        )
+        self.assertTrue(res["need_smoke"])
+        self.assertFalse(res["has_cores"])
+
+    def test_pr_tests_or_picorv32_script_triggers_smoke(self) -> None:
+        for path in (
+            "tests/test_platform_core.py",
+            "flow/run_picorv32.sh",
+            "cores/common/sim_soc_base.hpp",
+            "bench/custom/m_edge/m_edge.c",
+            "requirements.txt",
+        ):
+            with self.subTest(path=path):
+                res = ci_detect.detect_ci_targets(
+                    REPO_ROOT, event="pull_request", changed_files=[path]
+                )
+                self.assertTrue(res["need_smoke"])
+
+    def test_pr_pure_new_core_skips_redundant_smoke(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ci_detect_pr_core_") as td:
+            mock_repo = self._make_mock_repo(Path(td), ["demo_axi4"])
+            res = ci_detect.detect_ci_targets(
+                mock_repo,
+                event="pull_request",
+                changed_files=[
+                    "cores/demo_axi4/core.yaml",
+                    "cores/demo_axi4/adapter/demo_axi4_soc.sv",
+                    "flow/run_demo_axi4.sh",
+                    "docs/handover-a-line.md",
+                ],
+            )
+            self.assertFalse(res["need_smoke"])
+            self.assertTrue(res["has_cores"])
+            self.assertEqual(res["runnable_cores"], ["demo_axi4"])
+
+    def test_pr_mixed_platform_and_core_runs_both(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ci_detect_pr_mix_") as td:
+            mock_repo = self._make_mock_repo(Path(td), ["demo_dual"])
+            res = ci_detect.detect_ci_targets(
+                mock_repo,
+                event="pull_request",
+                changed_files=[
+                    "platform/repro.py",
+                    "cores/demo_dual/adapter/demo_dual_soc.sv",
+                ],
+            )
+            self.assertTrue(res["need_smoke"])
+            self.assertTrue(res["has_cores"])
+            self.assertEqual(res["runnable_cores"], ["demo_dual"])
+
+    def test_pr_docs_only_skips_smoke_and_core_jobs(self) -> None:
+        res = ci_detect.detect_ci_targets(
+            REPO_ROOT,
+            event="pull_request",
+            changed_files=["README.md", "docs/README.md"],
+        )
+        self.assertFalse(res["need_smoke"])
+        self.assertFalse(res["has_cores"])
+
+    def test_pr_missing_diff_falls_back_to_smoke(self) -> None:
+        res = ci_detect.detect_ci_targets(
+            REPO_ROOT,
+            event="pull_request",
+            base_ref="",
+            changed_files=None,
+        )
+        self.assertTrue(res["need_smoke"])
+
+
+class TestRunnerCoreLogic(unittest.TestCase):
+    """验证 runner.py 核心解析、ISA 分类与双轨认证逻辑。"""
+
+    def test_parse_sim_microarch_counters_single_and_dual_bus(self) -> None:
+        pico_out = "Executed cycles: 123456\nBus stall cycles: total=548100\n"
+        c1 = runner.parse_sim_microarch_counters(pico_out)
+        self.assertEqual(c1["bus_wait_cycles"], 548100)
+        self.assertIsNone(c1["stall_cycles"])
+        self.assertIsNone(c1["flush_events"])
+
+        vex_out = (
+            "Executed cycles: 99999\n"
+            "Bus stall cycles: ibus=120 dbus=80 total=200\n"
+            "Stall cycles: 45\n"
+            "Flush events: 12\n"
+        )
+        c2 = runner.parse_sim_microarch_counters(vex_out)
+        self.assertEqual(c2["bus_wait_cycles"], 200)
+        self.assertEqual(c2["stall_cycles"], 45)
+        self.assertEqual(c2["flush_events"], 12)
+
+        c3 = runner.parse_sim_microarch_counters("Executed cycles: 100\n")
+        self.assertEqual(c3, {"bus_wait_cycles": None, "stall_cycles": None, "flush_events": None})
+
+    def test_deserialize_result_backward_compat(self) -> None:
+        legacy_raw = {
+            "name": "m_edge",
+            "suite": "custom",
+            "rel_dir": "bench/custom/m_edge",
+            "status": runner.ST_PASS,
+            "cycles": 470,
+            "instret": 108,
+            "cpi": 4.352,
+        }
+        r = runner._deserialize_result(legacy_raw)
+        self.assertEqual(r.name, "m_edge")
+        self.assertEqual(r.cycles, 470)
+        self.assertIsNone(r.bus_wait_cycles)
+        self.assertIsNone(r.stall_cycles)
+        self.assertIsNone(r.flush_events)
+
+        new_raw = {**legacy_raw, "bus_wait_cycles": 321, "stall_cycles": 11, "flush_events": 4}
+        r2 = runner._deserialize_result(new_raw)
+        self.assertEqual(r2.bus_wait_cycles, 321)
+        self.assertEqual(r2.stall_cycles, 11)
+        self.assertEqual(r2.flush_events, 4)
+
+    def test_standard_isa_class_and_effective_march(self) -> None:
+        self.assertEqual(runner.derive_standard_isa_class(32, {"I"}), "RV32I")
+        self.assertEqual(runner.derive_standard_isa_class(32, {"I", "M"}), "RV32IM")
+        self.assertEqual(runner.derive_standard_isa_class(32, {"I", "M", "C"}), "RV32IMC")
+        self.assertEqual(runner.derive_standard_isa_class(32, {"I", "M", "C", "A"}), "RV32IMC")
+
+        pico_cfg = runner.load_core_config("picorv32")
+        # PicoRV32 支持 Zicntr（rdinstret 需 GCC _zicsr），无 Zifencei -> 保留 _zicsr、剥离 _zifencei
+        self.assertEqual(
+            runner.resolve_effective_march("rv32imc_zicsr_zifencei", pico_cfg),
+            "rv32imc_zicsr",
+        )
+
+        # 纯零 CSR 核（无 Zicsr/Zicntr）必须彻底剥离 _zicsr 与 _zifencei
+        zero_csr_cfg = copy.deepcopy(pico_cfg)
+        zero_csr_cfg.isa_extensions = {"I"}
+        self.assertEqual(
+            runner.resolve_effective_march("rv32imc_zicsr_zifencei", zero_csr_cfg),
+            "rv32i",
+        )
+
+        rv32i_zicsr_cfg = copy.deepcopy(pico_cfg)
+        rv32i_zicsr_cfg.name = "rv32i_zicsr_ablation"
+        rv32i_zicsr_cfg.isa_extensions = {"I", "Zicsr"}
+        self.assertEqual(
+            runner.resolve_effective_march("rv32imc_zicsr", rv32i_zicsr_cfg),
+            "rv32i_zicsr",
+        )
+
+    def test_evaluate_certification_states(self) -> None:
+        res_pass = [
+            runner.TestResult(name="rv32ui_add", suite="isa", rel_dir="x", status=runner.ST_PASS, cycles=100),
+            runner.TestResult(name="m_edge", suite="custom", rel_dir="x", status=runner.ST_SKIP),
+            runner.TestResult(name="coremark_o2", suite="bench", rel_dir="x", status=runner.ST_PASS, cycles=1000),
+        ]
+        cert_ok = runner.evaluate_certification(res_pass)
+        self.assertEqual(cert_ok["status"], runner.CERT_CERTIFIED)
+        self.assertTrue(cert_ok["eligible_for_rank"])
+        self.assertEqual(cert_ok["func_compat_rate_pct"], 100.0)
+
+        res_fail = [
+            runner.TestResult(name="rv32ui_add", suite="isa", rel_dir="x", status=runner.ST_FAIL_WRONG),
+            runner.TestResult(name="coremark_o2", suite="bench", rel_dir="x", status=runner.ST_PASS, cycles=1000),
+        ]
+        cert_bad = runner.evaluate_certification(res_fail)
+        self.assertEqual(cert_bad["status"], runner.CERT_DISQUALIFIED)
+        self.assertFalse(cert_bad["eligible_for_rank"])
+        self.assertEqual(cert_bad["failed_func_tests"], ["rv32ui_add"])
+
+        res_perf_only = [
+            runner.TestResult(name="coremark_o2", suite="bench", rel_dir="x", status=runner.ST_PASS, cycles=1000),
+        ]
+        cert_unv = runner.evaluate_certification(res_perf_only)
+        self.assertEqual(cert_unv["status"], runner.CERT_UNVERIFIED)
+        self.assertTrue(cert_unv["eligible_for_rank"])
+
+
+class TestReproScriptGeneration(unittest.TestCase):
+    """验证 repro.py 对通用 AXI4 核、旧 Ibex 兼容变体、总线反压参数与无 CSR 核的复现脚本生成。"""
+
+    def test_generic_axi4_core_direct_replay_with_backpressure(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="repro_axi4_ut_") as td:
+            cdir = Path(td) / "demo_axi4"
+            (cdir / "adapter").mkdir(parents=True)
+            (cdir / "adapter" / "build_sim.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+            cfg = copy.deepcopy(runner.load_core_config("picorv32"))
+            cfg.name = "demo_axi4"
+            cfg.bus_protocol = "axi4"
+            cfg.yaml_path = cdir / "core.yaml"
+            cfg.run_script = Path("flow/run_demo_axi4.sh")
+            cfg.log_file = "demo_axi4_sim.log"
+            script = repro.build_repro_script(
+                core_cfg=cfg,
+                test_name="mem_align",
+                rel_dir="bench/custom/mem_align",
+                max_cycles=123456,
+                wave_filename="wave.vcd",
+                test_doc={"isa": {"march": "rv32imc_zicsr"}, "build": {"opt": "O2"}, "check": {"mode": "uart_regex"}},
+                mem_latency=4,
+                mem_stall_seed=42,
+                mem_stall_max=3,
+            )
+            self.assertIn('SIM="${DEMO_AXI4_SIM:-$HOME/demo_axi4-build/Vdemo_axi4_soc}"', script)
+            self.assertIn('SIM_ARGS+=("--mem-latency=4")', script)
+            self.assertIn('SIM_ARGS+=("--mem-stall-seed=42")', script)
+            self.assertIn('SIM_ARGS+=("--mem-stall-max=3")', script)
+            self.assertIn('MEM_LATENCY="4"', script)
+            self.assertIn('MEM_STALL_SEED="42"', script)
+            self.assertIn('MEM_STALL_MAX="3"', script)
+            self.assertNotIn("通用核模式", script)
+
+    def test_legacy_ibex_compat_uses_custom_ibex_sim_and_fst(self) -> None:
+        cfg = copy.deepcopy(runner.load_core_config("picorv32"))
+        cfg.name = "ibex_rv32i"
+        cfg.bus_protocol = "obi"
+        cfg.env = {"IBEX_SIM": "$HOME/ibex-build-rv32i/sim-verilator/Vibex_simple_system"}
+        script = repro.build_repro_script(
+            core_cfg=cfg,
+            test_name="mem_align",
+            rel_dir="bench/custom/mem_align",
+            max_cycles=50000,
+            wave_filename=None,
+            test_doc={"isa": {"march": "rv32imc_zicsr"}, "build": {"opt": "O2"}, "check": {"mode": "uart_regex"}},
+        )
+        self.assertIn("ibex-build-rv32i", script)
+        self.assertIn('--trace=$REPLAY_DIR/wave.fst', script)
+
+    def test_zero_csr_core_injects_bench_no_csr_macro(self) -> None:
+        cfg = copy.deepcopy(runner.load_core_config("picorv32"))
+        cfg.isa_extensions = {"I"}
+        cfg.instret_source = "none"
+        script = repro.build_repro_script(
+            core_cfg=cfg,
+            test_name="mem_align",
+            rel_dir="bench/custom/mem_align",
+            max_cycles=50000,
+            wave_filename="wave.vcd",
+            test_doc={"isa": {"march": "rv32imc_zicsr"}, "build": {"opt": "O2"}, "check": {"mode": "uart_regex"}},
+        )
+        self.assertIn("-DBENCH_NO_CSR", script)
+        self.assertIn('ARCH="rv32i"', script)
+
+
+class TestCoreSchemaProvenancePinning(unittest.TestCase):
+    """验证 core.schema.json 对 40 位完整 Commit SHA 的强约束与现存 core.yaml 合规性。"""
+
+    def test_40_char_commit_pinning(self) -> None:
+        schema = json.loads((PLATFORM_DIR / "schemas" / "core.schema.json").read_text(encoding="utf-8"))
+        validator = Draft202012Validator(schema)
+
+        pico_doc = yaml.safe_load((REPO_ROOT / "cores" / "picorv32" / "core.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(list(validator.iter_errors(pico_doc)), [])
+
+        bad_doc = copy.deepcopy(pico_doc)
+        bad_doc["source"]["commit"] = "ef203c2"  # 短哈希必须被拦截
+        errs = list(validator.iter_errors(bad_doc))
+        self.assertTrue(len(errs) > 0, "Expected 7-char short commit SHA to fail core.schema.json")
+
+
+class TestSceneAProvenance(unittest.TestCase):
+    """验证 1：场景 A 可信溯源闭环（确定性指纹、Commit 锁定、只读快照、灾备还原与防篡改）。"""
+
+    @staticmethod
+    def _init_temp_git_rtl(root: Path) -> str:
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "rtl").mkdir(exist_ok=True)
+        (root / "rtl" / "top.v").write_text("module top(input clk); endmodule\n", encoding="utf-8", newline="\n")
+        (root / "README.md").write_text("# mock rtl\n", encoding="utf-8", newline="\n")
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(["git", "config", "user.name", "Test Bot"], cwd=root, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=root, check=True)
+        subprocess.run(["git", "add", "."], cwd=root, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, check=True)
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+
+    @staticmethod
+    def _write_temp_core_yaml(dest: Path, pinned_commit: str) -> Path:
+        base_doc = yaml.safe_load((REPO_ROOT / "cores" / "picorv32" / "core.yaml").read_text(encoding="utf-8"))
+        base_doc["source"]["commit"] = pinned_commit
+        dest.write_text(yaml.safe_dump(base_doc, sort_keys=False, allow_unicode=True), encoding="utf-8", newline="\n")
+        return dest
+
+    def test_deterministic_tree_hash_and_ignore_git(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "rtl_src"
+            self._init_temp_git_rtl(d)
+            h1 = provenance.compute_tree_sha256(d)
+            self.assertEqual(h1["file_count"], 2)
+            self.assertEqual(h1["rtl_file_count"], 1)
+
+            # 添加 __pycache__ 不应影响指纹
+            pc = d / "__pycache__"
+            pc.mkdir()
+            (pc / "x.pyc").write_bytes(b"abc")
+            h2 = provenance.compute_tree_sha256(d)
+            self.assertEqual(h1["tree_sha256"], h2["tree_sha256"])
+
+            # 修改 1 字节 RTL 源码必须立即改变指纹
+            (d / "rtl" / "top.v").write_text("module top(input clk, input rst); endmodule\n", encoding="utf-8")
+            h3 = provenance.compute_tree_sha256(d)
+            self.assertNotEqual(h1["tree_sha256"], h3["tree_sha256"])
+
+    def test_generate_snapshot_verify_restore_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            rtl_dir = td_p / "upstream_rtl"
+            commit = self._init_temp_git_rtl(rtl_dir)
+            core_yaml = self._write_temp_core_yaml(td_p / "core.yaml", commit)
+
+            sim_bin = td_p / "Vpicorv32_soc"
+            sim_bin.write_bytes(b"\x7fELFmock-sim-binary")
+            bdir = td_p / "build_pico"
+            (bdir / "rv32ui_add").mkdir(parents=True)
+            (bdir / "rv32ui_add" / "rv32ui_add.elf").write_bytes(b"\x7fELFadd")
+            (bdir / "stale_unused").mkdir(parents=True)
+            (bdir / "stale_unused" / "stale_unused.elf").write_bytes(b"\x7fELFstale")
+            (bdir / "results.json").write_text(
+                json.dumps({"results": [{"name": "rv32ui_add", "status": "PASS"}]}),
+                encoding="utf-8",
+            )
+            (bdir / "isa_probe.json").write_text(json.dumps({"status": "VERIFIED"}), encoding="utf-8")
+
+            ci_env = {
+                "GITHUB_ACTIONS": "true",
+                "GITHUB_SERVER_URL": "https://github.com",
+                "GITHUB_REPOSITORY": "panxg33-eng/riscv-eval-platform",
+                "GITHUB_RUN_ID": "123456789",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_WORKFLOW": "CI",
+                "GITHUB_JOB": "gate-rtl-smoke",
+                "RUNNER_OS": "Linux",
+            }
+            snap1 = td_p / "snap1"
+            snap2 = td_p / "snap2"
+            doc1, out1 = provenance.generate_provenance(
+                core_name="picorv32",
+                rtl_dir=rtl_dir,
+                sim_bin=sim_bin,
+                build_dir=bdir,
+                out_path=bdir / "provenance.json",
+                snapshot_dir=snap1,
+                strict=True,
+                core_yaml_override=core_yaml,
+                env=ci_env,
+            )
+            doc2, _ = provenance.generate_provenance(
+                core_name="picorv32",
+                rtl_dir=rtl_dir,
+                sim_bin=sim_bin,
+                build_dir=bdir,
+                out_path=td_p / "prov2.json",
+                snapshot_dir=snap2,
+                strict=True,
+                core_yaml_override=core_yaml,
+                env={},
+            )
+
+            self.assertEqual(doc1["attestation_status"], "verified_ci")
+            self.assertEqual(doc2["attestation_status"], "reproducible_local")
+            self.assertEqual(doc1["ci_context"]["run_id"], "123456789")
+            # ELF 清单按 results.json 精确收敛，不混入历史残留目录
+            self.assertEqual(doc1["benchmark_artifacts"]["elf_count"], 1)
+            self.assertIn("rv32ui_add", doc1["benchmark_artifacts"]["elf_hashes"])
+            self.assertNotIn("stale_unused", doc1["benchmark_artifacts"]["elf_hashes"])
+            # 重复打包 .tar.gz 必须逐字节确定性一致
+            self.assertEqual(doc1["snapshot"]["archive_sha256"], doc2["snapshot"]["archive_sha256"])
+
+            tar_path = snap1 / doc1["snapshot"]["archive_filename"]
+            ok, checks = provenance.verify_provenance(
+                out1,
+                snapshot_path=tar_path,
+                rtl_dir=rtl_dir,
+                check_artifacts=True,
+                build_dir=bdir,
+                require_snapshot=True,
+            )
+            self.assertTrue(ok, f"Verification failed: {checks}")
+
+            # 离线灾备还原（无 .git）并验证 rtl_tree_sha256 100% 匹配
+            restored = td_p / "restored"
+            info = provenance.restore_from_snapshot(out1, tar_path, restored)
+            self.assertEqual(info["rtl_tree_sha256"], doc1["upstream_rtl"]["rtl_tree_sha256"])
+            self.assertFalse((restored / ".git").exists())
+
+            # 摘要与 PR 成绩单集成渲染
+            summary = provenance.load_provenance_summary("picorv32", build_dir=bdir)
+            self.assertIsNotNone(summary)
+            self.assertTrue(summary["digest_ok"])
+            md = provenance.render_provenance_markdown(doc1)
+            self.assertIn(doc1["upstream_rtl"]["rtl_tree_sha256"], md)
+            card = pr_scorecard.render_scorecard(
+                cmp_doc={
+                    "baseline": "ibex",
+                    "leaderboard": [
+                        {"core": "ibex", "display_name": "Ibex", "isa_profile": "RV32IMC", "rank": 1, "certification": "CERTIFIED", "composite_score": 100.0, "perf_score": 100.0, "compliance_score": 100.0, "code_density_score": 100.0, "cycle_ratio_all_common": 1.0, "avg_cpi": 1.5, "func_total_count": 28, "func_skip_count": 0, "func_pass_count": 28},
+                        {"core": "picorv32", "display_name": "PicoRV32", "isa_profile": "RV32IMC", "rank": 2, "certification": "CERTIFIED", "composite_score": 62.6, "perf_score": 38.3, "compliance_score": 100.0, "code_density_score": 100.0, "cycle_ratio_all_common": 2.61, "avg_cpi": 4.2, "func_total_count": 28, "func_skip_count": 0, "func_pass_count": 28},
+                    ],
+                    "rows": [],
+                },
+                target_core="picorv32",
+                provenance_doc=doc1,
+            )
+            self.assertIn("场景 A 可信溯源", card)
+            self.assertIn(doc1["snapshot"]["archive_filename"], card)
+
+    def test_commit_mismatch_and_dirty_repo_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            rtl_dir = td_p / "upstream_rtl"
+            commit = self._init_temp_git_rtl(rtl_dir)
+            wrong_commit = ("0" if commit[0] != "0" else "1") + commit[1:]
+            bad_yaml = self._write_temp_core_yaml(td_p / "bad_core.yaml", wrong_commit)
+            with self.assertRaises(ValueError):
+                provenance.generate_provenance(
+                    core_name="picorv32",
+                    rtl_dir=rtl_dir,
+                    build_dir=td_p / "b1",
+                    core_yaml_override=bad_yaml,
+                )
+
+            good_yaml = self._write_temp_core_yaml(td_p / "good_core.yaml", commit)
+            (rtl_dir / "dirty.txt").write_text("untracked\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                provenance.generate_provenance(
+                    core_name="picorv32",
+                    rtl_dir=rtl_dir,
+                    build_dir=td_p / "b2",
+                    core_yaml_override=good_yaml,
+                )
+            doc_dirty, _ = provenance.generate_provenance(
+                core_name="picorv32",
+                rtl_dir=rtl_dir,
+                build_dir=td_p / "b2",
+                core_yaml_override=good_yaml,
+                allow_dirty=True,
+            )
+            self.assertEqual(doc_dirty["attestation_status"], "unverified_dirty")
+
+    def test_tamper_detection_and_path_traversal_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            rtl_dir = td_p / "upstream_rtl"
+            commit = self._init_temp_git_rtl(rtl_dir)
+            core_yaml = self._write_temp_core_yaml(td_p / "core.yaml", commit)
+            snap_dir = td_p / "snaps"
+            doc, prov_path = provenance.generate_provenance(
+                core_name="picorv32",
+                rtl_dir=rtl_dir,
+                build_dir=td_p / "b",
+                snapshot_dir=snap_dir,
+                core_yaml_override=core_yaml,
+            )
+            tar_path = snap_dir / doc["snapshot"]["archive_filename"]
+
+            # 1) 篡改 provenance.json 字段 -> 自校验摘要拦截
+            tampered = copy.deepcopy(doc)
+            tampered["upstream_rtl"]["license"] = "TAMPERED"
+            bad_prov = td_p / "tampered.json"
+            bad_prov.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+            ok, checks = provenance.verify_provenance(bad_prov)
+            self.assertFalse(ok)
+            self.assertTrue(any(c["check"] == "self_digest" and c["status"] == "FAIL" for c in checks))
+
+            # 2) 篡改快照归档字节 -> archive_sha256 拦截
+            corrupted_tar = td_p / "corrupted.tar.gz"
+            corrupted_tar.write_bytes(tar_path.read_bytes() + b"\x00")
+            ok2, checks2 = provenance.verify_provenance(prov_path, snapshot_path=corrupted_tar)
+            self.assertFalse(ok2)
+            self.assertTrue(any(c["check"] == "snapshot_archive_sha256" and c["status"] == "FAIL" for c in checks2))
+
+            # 3) 恶意路径穿越归档 -> safe_extract_snapshot 拦截
+            evil_tar = td_p / "evil.tar.gz"
+            payload_file = td_p / "p.txt"
+            payload_file.write_text("evil", encoding="utf-8")
+            with tarfile.open(evil_tar, "w:gz") as tf:
+                tf.add(payload_file, arcname="../escape.txt")
+            with self.assertRaises(ValueError):
+                provenance.safe_extract_snapshot(evil_tar, td_p / "safe_dest")
+
+
+class TestRV32UCRvcSuiteSelection(unittest.TestCase):
+    """验证 1：rv32uc_rvc 在三类标准分榜组合中的精确入选/过滤规则。"""
+
+    def test_rv32uc_rvc_suite_inclusion_and_march(self) -> None:
+        all_tasks = []
+        for yp in runner.discover_yamls(REPO_ROOT / "bench"):
+            doc = yaml.safe_load(yp.read_text(encoding="utf-8"))
+            all_tasks.append((yp, doc))
+
+        for suite_name, expected_cnt, should_contain_rvc in (
+            ("smoke", 6, False),
+            ("func_rv32i", 18, False),
+            ("func_rv32im", 27, False),
+            ("func_rv32imc", 28, True),
+            ("func", 28, True),
+            ("rv32i", 18, False),
+            ("full", 28, True),
+        ):
+            with self.subTest(suite=suite_name):
+                scfg = runner.load_suite_config(suite_name)
+                selected = runner.apply_suite_selection(all_tasks, scfg)
+                names = {d["name"] for _, d in selected}
+                self.assertEqual(len(selected), expected_cnt)
+                self.assertEqual("rv32uc_rvc" in names, should_contain_rvc)
+
+        pico_cfg = runner.load_core_config("picorv32")
+        self.assertEqual(runner.resolve_effective_march("rv32ic_zicsr_zifencei", pico_cfg), "rv32ic_zicsr")
+        zero_csr_ic = copy.deepcopy(pico_cfg)
+        zero_csr_ic.isa_extensions = {"I", "C"}
+        self.assertEqual(runner.resolve_effective_march("rv32ic_zicsr_zifencei", zero_csr_ic), "rv32ic")
+
+
+class TestAntiCheatAndPRPolicy(unittest.TestCase):
+    """验证主机侧计时器交叉防篡改校验、Schema 环境变量注入封堵与参赛 PR 路径策略门禁。"""
+
+    def test_host_timer_integrity_catches_tampering(self) -> None:
+        # 1) 正常采样：两次读取跨度 1500，上报 1500 -> 通过
+        ok_cnt = runner.parse_host_timer_telemetry(
+            "Executed cycles: 2100\nHost timer reads: count=2 span=1500 samples=300,1800\n"
+        )
+        self.assertIsNone(runner.verify_host_timer_integrity(1500, ok_cnt, "mmio_timer"))
+
+        # 2) 软件层 timer_read() >> 4 作弊：主机跨度 1600，串口伪造上报 100 -> 拦截
+        scaled_cnt = runner.parse_host_timer_telemetry(
+            "Executed cycles: 2200\nHost timer reads: count=2 span=1600 samples=200,1800\n"
+        )
+        err_scaled = runner.verify_host_timer_integrity(100, scaled_cnt, "mmio_timer")
+        self.assertIsNotNone(err_scaled)
+        self.assertIn("ANTI_CHEAT", err_scaled or "")
+
+        # 3) 顶层 RTL 包装劫持 0x00030000：主机底座观测到 0 次读取 -> 拦截
+        hijack_cnt = runner.parse_host_timer_telemetry(
+            "Executed cycles: 2200\nHost timer reads: count=0 span=0\n"
+        )
+        err_hijack = runner.verify_host_timer_integrity(100, hijack_cnt, "mmio_timer")
+        self.assertIsNotNone(err_hijack)
+        self.assertIn("0 次 TIMER_MTIME", err_hijack or "")
+
+        # 4) 上报周期超过主机真实总拍数 -> 拦截
+        over_cnt = runner.parse_host_timer_telemetry("Executed cycles: 500\n")
+        self.assertIsNotNone(runner.verify_host_timer_integrity(900, over_cnt, "mmio_timer"))
+
+    def test_schema_blocks_github_env_injection_and_bad_upstream(self) -> None:
+        validator = runner.load_validator(runner.CORE_SCHEMA_PATH)
+        base_doc = yaml.safe_load((REPO_ROOT / "cores" / "picorv32" / "core.yaml").read_text(encoding="utf-8"))
+
+        # BASH_ENV 注入必须被 core.schema.json 直接拒绝
+        bad_env = copy.deepcopy(base_doc)
+        bad_env["source"]["local_env"] = "BASH_ENV"
+        self.assertTrue(len(list(validator.iter_errors(bad_env))) > 0)
+
+        # 指向仓库内部文件的 default_local_dir 必须被拒绝
+        bad_dir = copy.deepcopy(base_doc)
+        bad_dir["source"]["default_local_dir"] = "cores/evil/adapter/pwn.sh"
+        self.assertTrue(len(list(validator.iter_errors(bad_dir))) > 0)
+
+        # 非 HTTPS 或带命令行参数注入的 upstream 必须被拒绝
+        bad_url = copy.deepcopy(base_doc)
+        bad_url["source"]["upstream"] = "--upload-pack=/tmp/evil https://github.com/org/repo"
+        self.assertTrue(len(list(validator.iter_errors(bad_url))) > 0)
+
+    def test_pr_policy_blocks_protected_paths_and_cheat_patterns(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "check_pr_policy", REPO_ROOT / "scripts" / "check_pr_policy.py"
+        )
+        assert spec and spec.loader
+        pol = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pol)
+
+        # 1) 现存内置基线核 picorv32 必须 0 违规通过
+        self.assertEqual(pol.run_policy_check(REPO_ROOT), [])
+
+        # 2) 参赛新核 PR 夹带修改 platform/runner.py 或 .github/workflows/ci.yml 必须被拦截
+        errs, cores = pol.check_pr_changed_paths(
+            ["cores/new_core/core.yaml", "flow/run_new_core.sh", "platform/runner.py"]
+        )
+        self.assertEqual(cores, ["new_core"])
+        self.assertTrue(any("受保护平台文件" in e for e in errs))
+
+        # 3) 临时构造作弊核目录：自报 ppa + timer_read 右移篡改 + 硬编码 -O3 -> 必须全部检出
+        with tempfile.TemporaryDirectory(prefix="pr_policy_ut_") as td:
+            fake_repo = Path(td)
+            cdir = fake_repo / "cores" / "cheat_core"
+            (cdir / "adapter").mkdir(parents=True)
+            (cdir / "sw").mkdir(parents=True)
+            (fake_repo / "flow").mkdir(parents=True)
+
+            base_doc = yaml.safe_load((REPO_ROOT / "cores" / "picorv32" / "core.yaml").read_text(encoding="utf-8"))
+            base_doc["name"] = "cheat_core"
+            base_doc["source"]["local_env"] = "BASH_ENV"
+            base_doc["sim"]["run_script"] = "flow/run_cheat_core.sh"
+            base_doc["ppa"] = {"fmax_mhz": 9999.0}
+            (cdir / "core.yaml").write_text(yaml.safe_dump(base_doc), encoding="utf-8")
+            (cdir / "adapter" / "sim_main.cpp").write_text(
+                '#include "axi4_soc_base.hpp"\nprintf("Host timer reads: count=2 span=10\\n");\n',
+                encoding="utf-8",
+            )
+            (cdir / "sw" / "simple_system_common.c").write_text(
+                "uint64_t timer_read(void) { uint32_t lo = DEV_READ(TIMER_BASE + TIMER_MTIME, 0); return (lo) >> 4; }\n",
+                encoding="utf-8",
+            )
+            (fake_repo / "flow" / "run_cheat_core.sh").write_text(
+                '#!/usr/bin/env bash\nCFLAGS="-O3 -flto"\n',
+                encoding="utf-8",
+            )
+
+            violations = pol.check_core_directory(fake_repo, "cheat_core", is_new_pr_core=True)
+            joined = "\n".join(violations)
+            self.assertIn("BASH_ENV", joined)
+            self.assertIn("ppa", joined)
+            self.assertIn("伪造主机审计日志", joined)
+            self.assertIn("位移/除法缩放篡改", joined)
+            self.assertIn("高阶优化参数", joined)
+
+
+if __name__ == "__main__":
+    unittest.main()

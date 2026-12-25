@@ -1,0 +1,48 @@
+schema_version: 1
+name: sig_stream
+suite: custom
+description: "外部种子输入加载 + RISCOF 32-bit 十六进制签名比对示范（check.mode=signature）：从 0x00140100 读取 input_seed.dat，经 4 轮 xorshift32 链式混合写入签名区 0x00180100，停机后 dump 并与 expected.sig 逐行核验。"
+source:
+  files: ["sig_stream.c"]
+  license: Apache-2.0
+isa:
+  march: rv32imc_zicsr
+  mabi: ilp32
+  requires: ["I"]
+build:
+  opt: O2
+inputs:
+  - file: "input_seed.dat"
+    addr: 0x00140100
+    format: binary
+    description: "8 个 32-bit 小端外部种子字（32 字节），仿真启动前由统一底座加载至 0x00140100"
+memory:
+  model: flat_sram
+  ram_base: 0x00100000
+  ram_size: 0x00100000
+  read_latency_cycles: 1
+  write_latency_cycles: 1
+  result_region:
+    addr: 0x00180100
+    length: 32
+    description: "8 个 32-bit 链式签名词（32 字节），停机后导出并格式化为 RISCOF 风格十六进制签名比对"
+measure_region:
+  start: "MEASURE_START() 位于 8 种子 xorshift32 链式混合循环入口"
+  end: "MEASURE_STOP() 位于第 8 个签名词写回 0x00180100 之后"
+  counter: mmio_mtime
+  description: "统计纯计算、条件分支与内存访存的 MMIO 周期数与可选退休指令数"
+run:
+  max_cycles: 50000
+  timeout_s: 30
+check:
+  mode: signature
+  dump_addr: 0x00180100
+  dump_length: 32
+  dump_file: "sig_dump.bin"
+  signature_ref: "expected.sig"
+metrics:
+  cycles_regex: '^CYCLES=([0-9a-fA-F]+)$'
+  instret_regex: '^INSTRET=([0-9a-fA-F]+)$'
+coverage:
+  instructions: ["lw", "sw", "xor", "slli", "srli", "andi", "beq", "add"]
+  dimensions: ["alu", "branch", "load_store", "corner_case"]

@@ -1,0 +1,81 @@
+name: Publish Leaderboard Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "history/**"
+      - "platform/history.py"
+      - "platform/report.py"
+      - "platform/schemas/history_snapshot.schema.json"
+      - "scripts/build_pages_site.py"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+    inputs:
+      snapshot:
+        description: "主排行榜展示的历史快照选择器（默认 latest，自动优先最新多核对比快照）"
+        required: false
+        default: "latest"
+        type: string
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build-pages:
+    name: Verify History Ledger & Build Zero-CDN Leaderboard Site
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Verify immutable leaderboard history ledger
+        run: |
+          python3 platform/history.py verify --history history/leaderboard_history.jsonl --strict
+          python3 platform/history.py list --history history/leaderboard_history.jsonl --last 10 --markdown
+
+      - name: Build zero-CDN static leaderboard site
+        run: |
+          python3 scripts/build_pages_site.py \
+            --history history/leaderboard_history.jsonl \
+            --snapshot "${{ inputs.snapshot || 'latest' }}" \
+            --out-dir build/pages_site
+
+      - name: Setup GitHub Pages
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/pages_site
+
+  deploy-pages:
+    name: Deploy Leaderboard to GitHub Pages
+    needs: build-pages
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

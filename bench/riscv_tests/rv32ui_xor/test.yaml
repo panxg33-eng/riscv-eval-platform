@@ -1,0 +1,28 @@
+schema_version: 1
+name: rv32ui_xor
+suite: isa
+description: riscv-tests RV32UI XOR 合规测试（按位异或寄存器逻辑与旁路，补齐自编层缺失）
+source:
+  files: [rv32ui_xor.S]
+  upstream: "riscv-tests@5cb0e0f (isa/rv64ui/xor.S)"
+  license: BSD-3-Clause
+isa:
+  march: rv32im_zicsr_zifencei
+  mabi: ilp32
+  requires: [I]
+build:
+  opt: O0
+target:
+  halt_mechanism: sim_ctrl
+run:
+  max_cycles: 500000
+check:
+  mode: uart_regex
+  pass_regex: '^RESULT: PASS$'
+  fail_regex: '^(RESULT: FAIL|TRAP_MCAUSE=)'
+metrics:
+  cycles_regex: '^CYCLES=([0-9A-Fa-f]+)$'
+  instret_regex: '^INSTRET=([0-9A-Fa-f]+)$'
+coverage:
+  instructions: [xor]
+  dimensions: [alu, hazard_data]

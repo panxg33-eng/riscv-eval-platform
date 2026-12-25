@@ -1,0 +1,39 @@
+# 统一跨平台（Windows + WSL/Linux + GitHub Actions）换行符规范
+# 避免 Windows CRLF 导致 WSL/Linux 下 Makefile、Shell 脚本、Python 报 \r 错误
+
+* text=auto
+
+# 脚本、构建与代码文件强制使用 LF
+*.sh        text eol=lf
+*.py        text eol=lf
+*.mk        text eol=lf
+Makefile    text eol=lf
+*.c         text eol=lf
+*.h         text eol=lf
+*.cpp       text eol=lf
+*.hpp       text eol=lf
+*.S         text eol=lf
+*.s         text eol=lf
+*.ld        text eol=lf
+*.v         text eol=lf
+*.sv        text eol=lf
+*.svh       text eol=lf
+*.yaml      text eol=lf
+*.yml       text eol=lf
+*.json      text eol=lf
+*.jsonl     text eol=lf
+*.md        text eol=lf
+.gitignore  text eol=lf
+.dockerignore text eol=lf
+Dockerfile* text eol=lf
+
+# Windows 批处理保留 CRLF
+*.bat       text eol=crlf
+*.cmd       text eol=crlf
+
+# 二进制文件不做文本转换
+*.png       binary
+*.jpg       binary
+*.pdf       binary
+*.zip       binary
+*.tar.gz    binary

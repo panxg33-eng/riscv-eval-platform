@@ -1,0 +1,26 @@
+schema_version: 1
+name: func_rv32i
+display_name: "RV32I 标准榜功能门禁组合 (L1 Pure-I · 18 项)"
+category: functional
+description: "面向只带 I 扩展的 RV32I 标准榜专用功能准入集：严格筛选 isa.requires ⊆ {I} 的 18 项纯用户态 L1 测试（11 项 rv32ui + 7 项纯 I 自编微架构/内存校验专项），不含 M 扩展乘除与 C 扩展压缩指令，纯 RV32I 核零 SKIP 全量校验。"
+dimensions:
+  - id: isa_rv32i
+    label: "RV32I 基础指令合规 (11 项)"
+    description: "11 项精选 rv32ui 用户态官方合规测试。"
+    tests: [rv32ui_add, rv32ui_and, rv32ui_bltu, rv32ui_jalr, rv32ui_ld_st, rv32ui_slti, rv32ui_sltiu, rv32ui_sra, rv32ui_srl, rv32ui_xor, rv32ui_xori]
+  - id: custom_rv32i
+    label: "纯 RV32I 微架构与内存校验专项 (7 项)"
+    description: "不依赖硬件乘除与特权 CSR 的 7 项 L1 自编专项。"
+    tests: [hazard_chain, branch_stress, mem_align, jump_link, shift_cmp, mem_io_checksum, sig_stream]
+selection:
+  include_suites:
+    - isa
+    - custom
+  isa_subset:
+    - I
+expect:
+  exact_tests: 18
+defaults:
+  timeout_s: 90
+  estimated_wall_s: 5
+  gate_role: functional

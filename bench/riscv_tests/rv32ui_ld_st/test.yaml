@@ -1,0 +1,28 @@
+schema_version: 1
+name: rv32ui_ld_st
+suite: isa
+description: riscv-tests RV32UI LD_ST 综合访存测试（全 5 Load + 3 Store 宽度与加载-存储旁路）
+source:
+  files: [rv32ui_ld_st.S]
+  upstream: "riscv-tests@5cb0e0f (isa/rv64ui/ld_st.S)"
+  license: BSD-3-Clause
+isa:
+  march: rv32im_zicsr_zifencei
+  mabi: ilp32
+  requires: [I]
+build:
+  opt: O0
+target:
+  halt_mechanism: sim_ctrl
+run:
+  max_cycles: 500000
+check:
+  mode: uart_regex
+  pass_regex: '^RESULT: PASS$'
+  fail_regex: '^(RESULT: FAIL|TRAP_MCAUSE=)'
+metrics:
+  cycles_regex: '^CYCLES=([0-9A-Fa-f]+)$'
+  instret_regex: '^INSTRET=([0-9A-Fa-f]+)$'
+coverage:
+  instructions: [lb, lbu, lh, lhu, lw, sb, sh, sw]
+  dimensions: [load_store, hazard_load_use, corner_case]

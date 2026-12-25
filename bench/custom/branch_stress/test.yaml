@@ -1,0 +1,24 @@
+schema_version: 1
+name: branch_stress
+suite: custom
+description: 分支方向压力专项（全跳/全不跳/交替/LFSR 伪随机），自检并采集周期/指令数
+source:
+  files: [branch_stress.c]
+isa:
+  march: rv32imc_zicsr
+  mabi: ilp32
+  requires: [I]
+build:
+  opt: O2
+run:
+  max_cycles: 2000000
+check:
+  mode: uart_regex
+  pass_regex: '^RESULT: PASS$'
+  fail_regex: '^(RESULT: FAIL|CHECK_FAIL)'
+metrics:
+  cycles_regex: '^CYCLES=([0-9A-Fa-f]+)$'
+  instret_regex: '^INSTRET=([0-9A-Fa-f]+)$'
+coverage:
+  instructions: [beq, blt, lw, slli, add, addi]
+  dimensions: [branch, hazard_control, hazard_load_use]

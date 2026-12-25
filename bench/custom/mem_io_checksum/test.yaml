@@ -1,0 +1,48 @@
+schema_version: 1
+name: mem_io_checksum
+suite: custom
+description: "外部二进制输入加载 + 内存结果区逐字节比对示范（check.mode=memory_compare）：从 0x00140000 读取外部输入向量 input_vec.dat，经纯 RV32I 搅拌运算后写入 0x00180000，由仿真器 dump 并与 expected_mem.dat 逐字节核验。"
+source:
+  files: ["mem_io_checksum.c"]
+  license: Apache-2.0
+isa:
+  march: rv32imc_zicsr
+  mabi: ilp32
+  requires: ["I"]
+build:
+  opt: O2
+inputs:
+  - file: "input_vec.dat"
+    addr: 0x00140000
+    format: binary
+    description: "16 个 32-bit 小端外部输入字（64 字节），仿真启动前由统一底座加载至 0x00140000"
+memory:
+  model: flat_sram
+  ram_base: 0x00100000
+  ram_size: 0x00100000
+  read_latency_cycles: 1
+  write_latency_cycles: 1
+  result_region:
+    addr: 0x00180000
+    length: 64
+    description: "16 个 32-bit 搅拌校验结果字（64 字节），停机后由仿真器导出供逐字节比对"
+measure_region:
+  start: "MEASURE_START() 位于 16 字输入读取与搅拌循环入口"
+  end: "MEASURE_STOP() 位于全部 16 个结果字写回 0x00180000 之后（不含串口输出与 dump）"
+  counter: mmio_mtime
+  description: "仅统计纯计算与内存读写主循环的 MMIO 周期数与可选退休指令数"
+run:
+  max_cycles: 50000
+  timeout_s: 30
+check:
+  mode: memory_compare
+  dump_addr: 0x00180000
+  dump_length: 64
+  dump_file: "mem_dump.bin"
+  expected_file: "expected_mem.dat"
+metrics:
+  cycles_regex: '^CYCLES=([0-9a-fA-F]+)$'
+  instret_regex: '^INSTRET=([0-9a-fA-F]+)$'
+coverage:
+  instructions: ["lw", "sw", "xor", "slli", "srli", "or", "add", "bltu"]
+  dimensions: ["alu", "load_store", "corner_case"]

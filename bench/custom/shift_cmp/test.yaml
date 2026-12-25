@@ -1,0 +1,24 @@
+schema_version: 1
+name: shift_cmp
+suite: custom
+description: 移位与比较边界专项（移位量取低5位、sra/srl、slt/sltu 在 INT_MIN/-1 上结论相反、sltiu 立即数符号扩展）
+source:
+  files: [shift_cmp.c]
+isa:
+  march: rv32imc_zicsr
+  mabi: ilp32
+  requires: [I]
+build:
+  opt: O2
+run:
+  max_cycles: 2000000
+check:
+  mode: uart_regex
+  pass_regex: '^RESULT: PASS$'
+  fail_regex: '^(RESULT: FAIL|CHECK_FAIL)'
+metrics:
+  cycles_regex: '^CYCLES=([0-9A-Fa-f]+)$'
+  instret_regex: '^INSTRET=([0-9A-Fa-f]+)$'
+coverage:
+  instructions: [sll, srl, sra, slli, srli, srai, slt, sltu, slti, sltiu]
+  dimensions: [alu, corner_case]

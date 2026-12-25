@@ -1,0 +1,4 @@
+# RISC-V 自动化评测平台 Python 依赖
+# 推荐在虚拟环境中安装: pip install -r requirements.txt
+pyyaml>=6.0
+jsonschema>=4.20

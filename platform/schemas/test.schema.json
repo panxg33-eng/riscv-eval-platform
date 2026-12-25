@@ -1,0 +1,191 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/riscv-eval-platform/test.schema.json",
+  "title": "RISC-V 评测平台 · 测试程序描述 (test.yaml)",
+  "description": "每个 bench/ 下的独立测试程序必须配一份 test.yaml，由 platform/validate_schema.py 校验。字段按 Ibex simple_system 内存映射设计，PicoRV32 等核通过 target.* 覆盖。",
+  "type": "object",
+  "required": ["schema_version", "name", "suite", "description", "isa", "build", "run", "check"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "const": 1 },
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_]*$",
+      "description": "全仓唯一的程序名，同时是源文件基名与 build/ 子目录名"
+    },
+    "suite": {
+      "enum": ["isa", "bench", "custom", "smoke"],
+      "description": "所属层：isa=指令合规 / bench=综合基准 / custom=自编专项 / smoke=秒级冒烟"
+    },
+    "board_scope": {
+      "enum": ["standard", "extreme"],
+      "default": "standard",
+      "description": "可选：所属榜单范围（standard=标准榜统一 -O2 必测项，默认；extreme=性能极限榜专用，允许非 -O2 多编译优化对比，不计入标准榜）"
+    },
+    "visibility": {
+      "enum": ["public", "hidden"],
+      "default": "public",
+      "description": "可选：测试可见性（public=主仓公开集，默认；hidden=主仓外私有隐藏集，失败时严格脱敏不泄漏输入、日志与黄金答案）"
+    },
+    "benchmark_tier": {
+      "enum": ["shortened_sim", "formal_hardware"],
+      "default": "shortened_sim",
+      "description": "可选：评测档位结构化标识（shortened_sim=RTL 缩短仿真估算档，默认；formal_hardware=满足官方时长/迭代规范的正式硬件实测档）"
+    },
+    "tier_note": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 240,
+      "description": "可选：档位参数说明（如 CoreMark ITERATIONS=1 相对官方 >=10s 规则的仿真缩短口径）"
+    },
+    "description": { "type": "string", "minLength": 1 },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "files": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "相对 test.yaml 所在目录的源文件" },
+        "upstream": { "type": "string", "description": "上游来源（如 riscv-tests@commit）；自编程序可省略" },
+        "license": { "type": "string" }
+      }
+    },
+    "isa": {
+      "type": "object",
+      "required": ["march", "mabi"],
+      "additionalProperties": false,
+      "properties": {
+        "march": { "type": "string", "pattern": "^rv32[a-z0-9_]+$", "description": "如 rv32imc_zicsr" },
+        "mabi": { "enum": ["ilp32", "ilp32e"] },
+        "requires": {
+          "type": "array",
+          "items": { "enum": ["I", "M", "C", "B", "Zicsr"] },
+          "uniqueItems": true,
+          "description": "被测核必须支持的扩展；不满足则状态判为 SKIP_INCOMPATIBLE 而非 FAIL"
+        }
+      }
+    },
+    "build": {
+      "type": "object",
+      "required": ["opt"],
+      "additionalProperties": false,
+      "properties": {
+        "opt": { "enum": ["O0", "O1", "O2", "O3", "Os"] },
+        "extra_cflags": { "type": "array", "items": { "type": "string" } },
+        "defines": { "type": "object", "additionalProperties": { "type": ["string", "number"] } }
+      }
+    },
+    "target": {
+      "type": "object",
+      "description": "内存映射/停机方式；缺省取 Ibex simple_system 值",
+      "additionalProperties": false,
+      "properties": {
+        "ram_base": { "type": "integer", "default": 1048576, "description": "0x100000" },
+        "entry": { "type": "integer", "default": 1048704, "description": "0x100080" },
+        "uart_out": { "type": "integer", "default": 131072, "description": "0x20000" },
+        "halt_addr": { "type": "integer", "default": 131080, "description": "0x20008 (SIM_CTRL_CTRL)" },
+        "halt_mechanism": { "enum": ["sim_ctrl", "tohost"], "default": "sim_ctrl" }
+      }
+    },
+    "inputs": {
+      "type": "array",
+      "minItems": 1,
+      "description": "可选：仿真启动前加载到指定 SRAM 地址的外部输入数据文件列表",
+      "items": {
+        "type": "object",
+        "required": ["file", "addr"],
+        "additionalProperties": false,
+        "properties": {
+          "file": { "type": "string", "minLength": 1, "description": "相对 test.yaml 所在目录的外部输入数据文件路径" },
+          "addr": { "type": "integer", "minimum": 0, "description": "加载目标字节地址（如 0x00140000）" },
+          "format": { "enum": ["binary", "hex"], "default": "binary" },
+          "description": { "type": "string" }
+        }
+      }
+    },
+    "memory": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "可选：显式描述测试所依赖的存储模型参数与内存结果区布局",
+      "properties": {
+        "model": { "enum": ["flat_sram", "harvard_sram"], "default": "flat_sram" },
+        "ram_base": { "type": "integer", "minimum": 0 },
+        "ram_size": { "type": "integer", "minimum": 1 },
+        "read_latency_cycles": { "type": "integer", "minimum": 1, "default": 1 },
+        "write_latency_cycles": { "type": "integer", "minimum": 1, "default": 1 },
+        "stall_seed": { "type": "integer", "minimum": 0, "default": 0, "description": "非 0 开启确定性伪随机总线反压（xorshift32 种子）" },
+        "stall_max_cycles": { "type": "integer", "minimum": 0, "default": 3, "description": "随机反压单次最大额外等待周期（仅 stall_seed != 0 生效）" },
+        "result_region": {
+          "type": "object",
+          "required": ["addr", "length"],
+          "additionalProperties": false,
+          "properties": {
+            "addr": { "type": "integer", "minimum": 0 },
+            "length": { "type": "integer", "minimum": 1 },
+            "description": { "type": "string" }
+          }
+        }
+      }
+    },
+    "measure_region": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "可选：显式描述周期/指令性能统计区间的起止语义与计时源",
+      "properties": {
+        "start": { "type": "string", "minLength": 1 },
+        "end": { "type": "string", "minLength": 1 },
+        "counter": { "enum": ["mcycle_minstret", "rdcycle_rdinstr", "mmio_mtime", "mixed"] },
+        "description": { "type": "string" }
+      }
+    },
+    "run": {
+      "type": "object",
+      "required": ["max_cycles"],
+      "additionalProperties": false,
+      "properties": {
+        "max_cycles": { "type": "integer", "minimum": 1, "description": "仿真周期上限，超过判 TIMEOUT" },
+        "timeout_s": { "type": "number", "exclusiveMinimum": 0, "description": "墙钟超时（秒），可选" }
+      }
+    },
+    "check": {
+      "type": "object",
+      "required": ["mode"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": { "enum": ["uart_regex", "memory_compare", "signature"], "description": "uart_regex=匹配串口日志；memory_compare=内存结果区逐字节比对；signature=RISCOF 32-bit 十六进制签名比对" },
+        "pass_regex": { "type": "string", "description": "串口日志必须匹配" },
+        "fail_regex": { "type": "string", "description": "串口日志若匹配则判 FAIL（优先于 pass）" },
+        "dump_addr": { "type": "integer", "minimum": 0, "description": "memory_compare / signature 模式下要导出的内存结果区起始地址" },
+        "dump_length": { "type": "integer", "minimum": 1, "description": "memory_compare / signature 模式下要导出的字节长度" },
+        "dump_file": { "type": "string", "minLength": 1, "pattern": "^[a-zA-Z0-9._-]+$", "description": "可选：仿真器导出的二进制文件名（纯文件名，默认 mem_dump.bin）" },
+        "expected_file": { "type": "string", "minLength": 1, "description": "memory_compare 模式：相对 test.yaml 目录的参考二进制文件" },
+        "signature_ref": { "type": "string", "minLength": 1, "description": "signature 模式：相对 test.yaml 目录的参考签名文件（每行 8 位小写十六进制字）" }
+      },
+      "allOf": [
+        { "if": { "properties": { "mode": { "const": "uart_regex" } } }, "then": { "required": ["pass_regex"] } },
+        { "if": { "properties": { "mode": { "const": "memory_compare" } } }, "then": { "required": ["dump_addr", "dump_length", "expected_file"] } },
+        { "if": { "properties": { "mode": { "const": "signature" } } }, "then": { "required": ["dump_addr", "dump_length", "signature_ref"] } }
+      ]
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cycles_regex": { "type": "string", "description": "第 1 捕获组为 16 进制周期数" },
+        "instret_regex": { "type": "string", "description": "第 1 捕获组为 16 进制退休指令数" },
+        "score_regex": { "type": "string", "description": "可选：基准自带得分（如 CoreMark 迭代/s）" }
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "声明本程序意图覆盖的指令与微架构维度，用于覆盖映射表",
+      "properties": {
+        "instructions": { "type": "array", "items": { "type": "string", "pattern": "^[a-z0-9_.]+$" }, "uniqueItems": true },
+        "dimensions": {
+          "type": "array",
+          "items": { "enum": ["alu", "mul_div", "load_store", "branch", "csr", "hazard_data", "hazard_load_use", "hazard_control", "corner_case", "real_workload"] },
+          "uniqueItems": true
+        }
+      }
+    }
+  }
+}

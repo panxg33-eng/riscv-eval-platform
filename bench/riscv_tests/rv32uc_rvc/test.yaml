@@ -1,0 +1,53 @@
+schema_version: 1
+name: rv32uc_rvc
+suite: isa
+description: riscv-tests RV32UC 压缩指令合规测试（覆盖 25 条 c.* 16 位编码指令及跨 4KB 页边界非对齐 32 位取指）
+source:
+  files: [rv32uc_rvc.S]
+  upstream: "riscv-tests@5cb0e0f (isa/rv32uc/rvc.S -> isa/rv64uc/rvc.S)"
+  license: BSD-3-Clause
+isa:
+  march: rv32ic_zicsr_zifencei
+  mabi: ilp32
+  requires: [I, C]
+build:
+  opt: O0
+target:
+  halt_mechanism: sim_ctrl
+run:
+  max_cycles: 500000
+check:
+  mode: uart_regex
+  pass_regex: '^RESULT: PASS$'
+  fail_regex: '^(RESULT: FAIL|TRAP_MCAUSE=)'
+metrics:
+  cycles_regex: '^CYCLES=([0-9A-Fa-f]+)$'
+  instret_regex: '^INSTRET=([0-9A-Fa-f]+)$'
+coverage:
+  instructions:
+    - c.addi4spn
+    - c.lw
+    - c.sw
+    - c.addi
+    - c.jal
+    - c.li
+    - c.addi16sp
+    - c.lui
+    - c.srli
+    - c.srai
+    - c.andi
+    - c.sub
+    - c.xor
+    - c.or
+    - c.and
+    - c.j
+    - c.beqz
+    - c.bnez
+    - c.slli
+    - c.lwsp
+    - c.jr
+    - c.mv
+    - c.jalr
+    - c.add
+    - c.swsp
+  dimensions: [alu, load_store, branch, hazard_control, corner_case]

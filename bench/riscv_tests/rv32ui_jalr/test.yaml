@@ -1,0 +1,28 @@
+schema_version: 1
+name: rv32ui_jalr
+suite: isa
+description: riscv-tests RV32UI JALR 合规测试（间接跳转链接、rd==rs1 与最低位清零）
+source:
+  files: [rv32ui_jalr.S]
+  upstream: "riscv-tests@5cb0e0f (isa/rv64ui/jalr.S)"
+  license: BSD-3-Clause
+isa:
+  march: rv32im_zicsr_zifencei
+  mabi: ilp32
+  requires: [I]
+build:
+  opt: O0
+target:
+  halt_mechanism: sim_ctrl
+run:
+  max_cycles: 500000
+check:
+  mode: uart_regex
+  pass_regex: '^RESULT: PASS$'
+  fail_regex: '^(RESULT: FAIL|TRAP_MCAUSE=)'
+metrics:
+  cycles_regex: '^CYCLES=([0-9A-Fa-f]+)$'
+  instret_regex: '^INSTRET=([0-9A-Fa-f]+)$'
+coverage:
+  instructions: [jalr, auipc]
+  dimensions: [branch, hazard_control, corner_case]

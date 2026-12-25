@@ -1,0 +1,24 @@
+schema_version: 1
+name: m_edge
+suite: custom
+description: RV32M 乘除边界专项（除零、INT_MIN/-1、mulh/mulhsu/mulhu 符号组合），自检并采集周期/指令数
+source:
+  files: [m_edge.c]
+isa:
+  march: rv32imc_zicsr
+  mabi: ilp32
+  requires: [I, M]
+build:
+  opt: O2
+run:
+  max_cycles: 2000000
+check:
+  mode: uart_regex
+  pass_regex: '^RESULT: PASS$'
+  fail_regex: '^(RESULT: FAIL|CHECK_FAIL)'
+metrics:
+  cycles_regex: '^CYCLES=([0-9A-Fa-f]+)$'
+  instret_regex: '^INSTRET=([0-9A-Fa-f]+)$'
+coverage:
+  instructions: [mul, mulh, mulhsu, mulhu, div, divu, rem, remu]
+  dimensions: [mul_div, corner_case]

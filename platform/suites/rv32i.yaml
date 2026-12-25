@@ -1,0 +1,30 @@
+schema_version: 1
+name: rv32i
+display_name: "RV32I 标准榜全量组合 (Public 18 项 + 挂载隐藏性能 27 项)"
+category: compatibility
+description: "面向只带 I 扩展的 RV32I 标准榜零 SKIP 组合：公开主仓内置 18 项纯 I L1 功能合规测试（11 rv32ui + 7 custom），通过 --extra-bench-dir 挂载私有隐藏性能集后自动叠加 27 项纯 I 兼容统一 -O2 性能基准（合共 45 项），严格满足 isa.requires ⊆ {I}、零 Zicsr 依赖且统一 MMIO 计时。"
+dimensions:
+  - id: rv32i_isa
+    label: "公开 RV32I L1 基础指令合规 (11 项)"
+    description: "11 项精选 rv32ui 用户态指令合规测试。"
+    tests: [rv32ui_add, rv32ui_and, rv32ui_bltu, rv32ui_jalr, rv32ui_ld_st, rv32ui_slti, rv32ui_sltiu, rv32ui_sra, rv32ui_srl, rv32ui_xor, rv32ui_xori]
+  - id: rv32i_custom
+    label: "公开纯 RV32I L1 微架构与内存校验专项 (7 项)"
+    description: "不依赖 M 扩展与 CSR 的 7 项自编微架构、边界与外部输入/签名校验测试。"
+    tests: [branch_stress, hazard_chain, jump_link, mem_align, shift_cmp, mem_io_checksum, sig_stream]
+  - id: rv32i_perf_hidden
+    label: "私有隐藏纯 RV32I 统一 -O2 性能基准（--extra-bench-dir 挂载 27 项）"
+    description: "挂载仓外隐藏性能集后自动纳入全部 27 项纯 I 兼容标准性能基准，在纯 RV32I 核上自动通过 libgcc 软乘除与 MMIO 计时运行。"
+selection:
+  include_suites:
+    - isa
+    - custom
+    - bench
+  isa_subset:
+    - I
+expect:
+  exact_tests: 18
+defaults:
+  timeout_s: 300
+  estimated_wall_s: 60
+  gate_role: mixed

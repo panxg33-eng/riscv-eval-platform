@@ -1,0 +1,28 @@
+schema_version: 1
+name: rv32um_mul
+suite: isa
+description: riscv-tests RV32UM MUL 合规测试（32 位乘法低位与全档位旁路）
+source:
+  files: [rv32um_mul.S]
+  upstream: "riscv-tests@5cb0e0f (isa/rv32um/mul.S)"
+  license: BSD-3-Clause
+isa:
+  march: rv32im_zicsr_zifencei
+  mabi: ilp32
+  requires: [I, M]
+build:
+  opt: O0
+target:
+  halt_mechanism: sim_ctrl
+run:
+  max_cycles: 500000
+check:
+  mode: uart_regex
+  pass_regex: '^RESULT: PASS$'
+  fail_regex: '^(RESULT: FAIL|TRAP_MCAUSE=)'
+metrics:
+  cycles_regex: '^CYCLES=([0-9A-Fa-f]+)$'
+  instret_regex: '^INSTRET=([0-9A-Fa-f]+)$'
+coverage:
+  instructions: [mul]
+  dimensions: [mul_div, hazard_data, corner_case]

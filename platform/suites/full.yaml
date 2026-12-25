@@ -1,0 +1,23 @@
+schema_version: 1
+name: full
+display_name: "标准榜全量评测组合 (Public 28 L1 + 挂载隐藏性能 27 项)"
+category: full
+description: "标准榜官方全量调度模板：公开主仓内置 28 项 L1 核心功能合规测试（11 rv32ui + 8 rv32um + 1 rv32uc_rvc + 8 custom）；通过 --extra-bench-dir 挂载私有隐藏性能集后，自动叠加全部 27 项标准 -O2 性能基准（自动排除 board_scope=extreme 用例），合共 55 项用于 RV32I / RV32IM / RV32IMC 三类标准分榜正式打榜与发布回归。"
+dimensions:
+  - id: functional_l1
+    label: "公开 L1 核心功能合规层 (28 项)"
+    description: "11 项 rv32ui + 8 项 rv32um + 1 项 rv32uc_rvc + 8 项无特权自编微架构与内存校验专项（RV32I 榜测 18 项，RV32IM 榜测 27 项，RV32IMC 榜全测 28 项）。"
+  - id: performance_hidden_o2
+    label: "私有隐藏统一 -O2 性能基准层（--extra-bench-dir 挂载 27 项）"
+    description: "性能基准统一迁至主仓外私有隐藏集，覆盖计算/控制/访存/综合四大性能赛道，统一 -O2 与 MMIO 计时，杜绝刷分与重复计权。"
+selection:
+  include_suites:
+    - isa
+    - custom
+    - bench
+expect:
+  exact_tests: 28
+defaults:
+  timeout_s: 240
+  estimated_wall_s: 45
+  gate_role: mixed

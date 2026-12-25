@@ -1,0 +1,24 @@
+schema_version: 1
+name: jump_link
+suite: custom
+description: 跳转/链接/立即数专项（jal/jalr 链接地址、jalr 清最低位、rd==rs1、lui/auipc、函数指针调用、向后跳）
+source:
+  files: [jump_link.c]
+isa:
+  march: rv32imc_zicsr
+  mabi: ilp32
+  requires: [I]
+build:
+  opt: O2
+run:
+  max_cycles: 2000000
+check:
+  mode: uart_regex
+  pass_regex: '^RESULT: PASS$'
+  fail_regex: '^(RESULT: FAIL|CHECK_FAIL)'
+metrics:
+  cycles_regex: '^CYCLES=([0-9A-Fa-f]+)$'
+  instret_regex: '^INSTRET=([0-9A-Fa-f]+)$'
+coverage:
+  instructions: [jal, jalr, lui, auipc]
+  dimensions: [branch, hazard_control, corner_case]

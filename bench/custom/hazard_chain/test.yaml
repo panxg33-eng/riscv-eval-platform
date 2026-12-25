@@ -1,0 +1,24 @@
+schema_version: 1
+name: hazard_chain
+suite: custom
+description: 流水线冒险专项（ALU 相关链、load-use 指针追逐、store→load 紧邻、分支方向交替），自检并采集周期/指令数
+source:
+  files: [hazard_chain.c]
+isa:
+  march: rv32imc_zicsr
+  mabi: ilp32
+  requires: [I]
+build:
+  opt: O2
+run:
+  max_cycles: 2000000
+check:
+  mode: uart_regex
+  pass_regex: '^RESULT: PASS$'
+  fail_regex: '^(RESULT: FAIL|CHECK_FAIL)'
+metrics:
+  cycles_regex: '^CYCLES=([0-9A-Fa-f]+)$'
+  instret_regex: '^INSTRET=([0-9A-Fa-f]+)$'
+coverage:
+  instructions: [add, sub, xor, slli, andi, addi, lw, sw, beq, blt]
+  dimensions: [alu, load_store, branch, hazard_data, hazard_load_use, hazard_control]

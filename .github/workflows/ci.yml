@@ -1,0 +1,794 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      core:
+        description: "指定要在云端单独测试的处理器核名（如新提交的 AXI4 核名；留空仅跑默认 PicoRV32 冒烟）"
+        required: false
+        default: ""
+        type: string
+      suite_file:
+        description: "传给 runner.py --suite-file 的声明式测试组合（默认 full.yaml：公开 28 项 L1 功能含 rv32uc_rvc；若仓库配置了 HIDDEN_BENCH_REPO/TOKEN 则自动叠加 27 项隐藏统一 -O2 性能基准合共 55 项；可选 smoke / func / func_rv32i / func_rv32im / func_rv32imc / rv32i）"
+        required: false
+        default: "platform/suites/full.yaml"
+        type: string
+      mem_latency:
+        description: "可选：覆盖 SRAM 固定额外访存等待周期数（0 = 默认 1 周期基线，>0 如 4/8 模拟片外存储延迟）"
+        required: false
+        default: "0"
+        type: string
+      mem_stall_seed:
+        description: "可选：覆盖确定性随机总线反压种子（0 = 关闭，非 0 如 42 开启 xorshift32 随机反压）"
+        required: false
+        default: "0"
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate-static:
+    name: Security Scan, Schema, Unit Tests & Core Detection
+    runs-on: ubuntu-latest
+    outputs:
+      need_smoke: ${{ steps.detect.outputs.need_smoke }}
+      cores: ${{ steps.detect.outputs.cores }}
+      has_cores: ${{ steps.detect.outputs.has_cores }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Sensitive file & artifact scan
+        run: python3 scripts/check_sensitive_files.py --mode git
+
+      - name: Contestant PR boundary & adapter anti-cheat policy check
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: python3 scripts/check_pr_policy.py
+
+      - name: Validate all core.yaml, suite & test.yaml schemas
+        run: python3 platform/validate_schema.py cores/*/core.yaml platform/suites/*.yaml bench/*/*/test.yaml
+
+      - name: Check Python & Shell script syntax
+        run: |
+          python3 -m py_compile platform/*.py scripts/*.py tests/*.py
+          bash -n flow/*.sh cores/*/adapter/*.sh docker/*.sh
+
+      - name: Run platform core unit tests (Python + C++17 AXI4 Slave)
+        run: |
+          python3 -m unittest discover -s tests -v
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -Icores/common tests/test_axi4_slave.cpp -o /tmp/test_axi4_slave
+          /tmp/test_axi4_slave
+          rm -f /tmp/test_axi4_slave /tmp/axi4_ut_*
+
+      - name: Verify immutable history ledger & Pages static site build
+        run: |
+          if [ -f history/leaderboard_history.jsonl ]; then
+            python3 platform/history.py verify --history history/leaderboard_history.jsonl --strict
+            python3 scripts/build_pages_site.py --history history/leaderboard_history.jsonl --out-dir /tmp/pages_site_ci_check
+            rm -rf /tmp/pages_site_ci_check
+          else
+            echo "[INFO] history/leaderboard_history.jsonl not yet initialized; skipping ledger check."
+          fi
+
+      - name: Detect PR changed paths (need_smoke) & new/modified cores
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          MANUAL_CORE: ${{ inputs.core }}
+        run: python3 scripts/detect_ci_targets.py
+
+  gate-rtl-smoke:
+    name: Baseline RTL Smoke (PicoRV32 + Verilator)
+    needs: gate-static
+    if: ${{ needs.gate-static.outputs.need_smoke == 'true' }}
+    runs-on: ubuntu-latest
+    env:
+      PICORV32_COMMIT: "ef203c2b0a3fb793280f5114941416c425c5b461"
+      PICORV32_DIR: "/tmp/_picorv32_local"
+      PICORV32_BUILD_DIR: "/tmp/picorv32-build"
+      PICORV32_SIM: "/tmp/picorv32-build/Vpicorv32_soc"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install Verilator & RISC-V GCC toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y verilator gcc-riscv64-unknown-elf
+          verilator --version
+          riscv64-unknown-elf-gcc --version | head -n 2
+
+      - name: Restore cached PicoRV32 Verilator binary
+        id: cache-sim
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.PICORV32_BUILD_DIR }}
+          key: picorv32-sim-${{ runner.os }}-${{ env.PICORV32_COMMIT }}-${{ hashFiles('cores/picorv32/adapter/**', 'cores/common/**') }}
+
+      - name: Fetch pinned PicoRV32 RTL (40-char Commit SHA)
+        run: |
+          rm -rf "$PICORV32_DIR"
+          git init "$PICORV32_DIR"
+          git -C "$PICORV32_DIR" remote add origin https://github.com/YosysHQ/picorv32.git
+          git -C "$PICORV32_DIR" fetch --depth 1 origin "$PICORV32_COMMIT"
+          git -C "$PICORV32_DIR" checkout FETCH_HEAD
+          git -C "$PICORV32_DIR" rev-parse HEAD
+
+      - name: Build PicoRV32 Verilator simulator (on cache miss)
+        if: steps.cache-sim.outputs.cache-hit != 'true'
+        run: bash cores/picorv32/adapter/build_sim.sh
+
+      - name: Run hardware ISA probe, 4-layer RTL smoke & Scene-A provenance attestation
+        run: |
+          python3 platform/runner.py \
+            --core picorv32 \
+            --verify-isa \
+            --suite-file platform/suites/smoke.yaml \
+            --provenance \
+            --provenance-strict \
+            --snapshot-dir build/picorv32/snapshots \
+            -j 4
+
+      - name: Verify Scene-A provenance, read-only RTL snapshot & rv32uc_rvc compliance
+        run: |
+          python3 platform/provenance.py verify build/picorv32/provenance.json \
+            --rtl-dir "$PICORV32_DIR" \
+            --check-workspace \
+            --check-artifacts \
+            --require-snapshot
+          python3 platform/runner.py \
+            --core picorv32 \
+            --filter '^rv32uc_rvc$' \
+            --out-root build/picorv32_rvc \
+            --no-html \
+            -j 1
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          prov = json.loads(Path("build/picorv32/provenance.json").read_text(encoding="utf-8"))
+          assert prov.get("attestation_status") == "verified_ci", f"Unexpected attestation_status: {prov.get('attestation_status')}"
+          assert prov.get("upstream_rtl", {}).get("commit_verified") is True, "Upstream commit was not verified!"
+
+          rvc_doc = json.loads(Path("build/picorv32_rvc/results.json").read_text(encoding="utf-8"))
+          rvc_rows = rvc_doc.get("results", [])
+          assert len(rvc_rows) == 1 and rvc_rows[0]["name"] == "rv32uc_rvc" and rvc_rows[0]["status"] == "PASS", (
+              f"Unexpected rv32uc_rvc result: {rvc_rows}"
+          )
+          print(
+              f"[ OK ] Scene-A provenance (verified_ci, rtl_tree={prov['upstream_rtl']['rtl_tree_sha256'][:12]}) "
+              f"and rv32uc_rvc (cycles={rvc_rows[0]['cycles']}, instret={rvc_rows[0]['instret']}) verified."
+          )
+          PY
+
+      - name: Verify smoke results, offline HTML report & ISA coverage script
+        run: |
+          python3 - <<'PY'
+          import json
+          import re
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          res = json.loads(Path("build/picorv32/results.json").read_text(encoding="utf-8"))
+          counts = res.get("counts", {})
+          assert counts.get("PASS") == 6, f"Expected PASS=6, got {counts}"
+          assert counts.get("SKIP_INCOMPATIBLE", 0) == 0, f"Expected SKIP_INCOMPATIBLE=0, got {counts}"
+          for bad in ("FAIL_WRONG_RESULT", "FAIL_COMPILE", "FAIL_SIM_ERROR", "TIMEOUT"):
+              assert counts.get(bad, 0) == 0, f"Unexpected {bad}: {counts}"
+
+          probe = json.loads(Path("build/picorv32/isa_probe.json").read_text(encoding="utf-8"))
+          assert probe.get("status") == "VERIFIED", f"Unexpected ISA probe status: {probe.get('status')}"
+
+          html = Path("build/picorv32/report.html").read_text(encoding="utf-8")
+          assert not re.search(r"<(script|link)[^>]*(src|href)=[\"']https?://", html, re.I), "External CDN tag detected!"
+          script_tags = re.findall(r"<script([^>]*)>(.*?)</script>", html, re.S | re.I)
+          js_blocks = []
+          json_blocks = 0
+          for attrs, body in script_tags:
+              if re.search(r'type=["\']application/json["\']', attrs, re.I):
+                  emb_doc = json.loads(body.replace("<\\/", "</"))
+                  assert emb_doc.get("audience") == "contestant", f"Expected contestant audience, got {emb_doc.get('audience')}"
+                  assert emb_doc.get("coverage") is None and emb_doc.get("dynamic_profile") is None, "Contestant HTML must not bundle coverage/dynamic_profile!"
+                  json_blocks += 1
+              else:
+                  js_blocks.append(body)
+          assert json_blocks >= 1, "No embedded JSON payload found in report.html"
+          assert js_blocks, "No inline JS <script> block found in report.html"
+          with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as tf:
+              tf.write("\n".join(js_blocks))
+              js_path = tf.name
+          subprocess.run(["node", "--check", js_path], check=True)
+          print("[ OK ] Smoke counts, ISA probe, offline HTML (0 CDN), JSON payload, and JS syntax all verified.")
+          PY
+          python3 platform/isa_coverage.py build/picorv32/branch_stress/branch_stress.dis
+
+      - name: Run dynamic instruction profile smoke & offline SVG HTML check
+        run: |
+          python3 platform/dynamic_profile.py collect \
+            --core picorv32 \
+            --suite-file platform/suites/smoke.yaml \
+            --strict \
+            --out-root build/picorv32_dynprof_ci \
+            --json build/picorv32/dynamic_profile.json \
+            -j 4
+          python3 platform/report.py \
+            --results-json build/picorv32/results.json \
+            --audience maintainer \
+            --dynamic-profile-json build/picorv32/dynamic_profile.json \
+            -o build/picorv32/report_maintainer.html
+          python3 - <<'PY'
+          import json
+          import re
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          dp = json.loads(Path("build/picorv32/dynamic_profile.json").read_text(encoding="utf-8"))
+          assert dp.get("total_programs") == 6, f"Expected 6 profiled programs, got {dp.get('total_programs')}"
+          assert dp.get("failed_count", 0) == 0, f"Unexpected failed_count: {dp.get('failed_count')}"
+          assert dp.get("unmatched_total", 0) == 0, f"Unexpected unmatched_total: {dp.get('unmatched_total')}"
+          assert dp.get("source_mode") == "pc_hist", f"Unexpected source_mode: {dp.get('source_mode')}"
+
+          html = Path("build/picorv32/report_maintainer.html").read_text(encoding="utf-8")
+          assert not re.search(r"<(script|link)[^>]*(src|href)=[\"']https?://", html, re.I), "External CDN tag detected!"
+          m = re.search(r'<script[^>]*type=["\']application/json["\'][^>]*>(.*?)</script>', html, re.S | re.I)
+          assert m is not None, "Missing embedded JSON in report_maintainer.html"
+          payload = json.loads(m.group(1).replace("<\\/", "</"))
+          assert payload.get("audience") == "maintainer", f"Expected maintainer audience, got {payload.get('audience')}"
+          assert (payload.get("dynamic_profile") or {}).get("total_programs") == 6, "Missing embedded dynamic_profile in report_maintainer.html"
+          js_blocks = [
+              body
+              for attrs, body in re.findall(r"<script([^>]*)>(.*?)</script>", html, re.S | re.I)
+              if not re.search(r'type=["\']application/json["\']', attrs, re.I)
+          ]
+          with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as tf:
+              tf.write("\n".join(js_blocks))
+              js_path = tf.name
+          subprocess.run(["node", "--check", js_path], check=True)
+          print("[ OK ] Dynamic profile smoke (6/6, unmatched=0) and embedded HTML SVG verified.")
+          PY
+
+      - name: Run deterministic random bus backpressure smoke (PicoRV32)
+        run: |
+          python3 platform/runner.py \
+            --core picorv32 \
+            --suite-file platform/suites/smoke.yaml \
+            --mem-stall-seed 42 \
+            --mem-stall-max 3 \
+            --out-root build/picorv32_stall \
+            --no-html \
+            -j 4
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          base = {r["name"]: r for r in json.loads(Path("build/picorv32/results.json").read_text(encoding="utf-8"))["results"]}
+          stall_doc = json.loads(Path("build/picorv32_stall/results.json").read_text(encoding="utf-8"))
+          counts = stall_doc.get("counts", {})
+          assert counts.get("PASS") == 6, f"Expected stall PASS=6, got {counts}"
+          assert counts.get("SKIP_INCOMPATIBLE", 0) == 0, f"Expected stall SKIP=0, got {counts}"
+          for bad in ("FAIL_WRONG_RESULT", "FAIL_COMPILE", "FAIL_SIM_ERROR", "TIMEOUT"):
+              assert counts.get(bad, 0) == 0, f"Unexpected stall {bad}: {counts}"
+
+          stall_map = {r["name"]: r for r in stall_doc["results"]}
+          probe_test = "branch_stress"
+          assert stall_map[probe_test]["cycles"] > base[probe_test]["cycles"], "Bus stalls did not increase cycles!"
+          assert stall_map[probe_test]["instret"] == base[probe_test]["instret"], "Instret drifted under bus stalls!"
+          assert (stall_map[probe_test].get("bus_wait_cycles") or 0) > 0, "Missing parsed bus_wait_cycles in results.json!"
+          sim_out = Path(f"build/picorv32_stall/{probe_test}/run/sim_stdout.txt").read_text(encoding="utf-8")
+          assert "Bus stall cycles:" in sim_out, "Missing Bus stall cycles log!"
+          print(
+              f"[ OK ] PicoRV32 random bus backpressure smoke passed "
+              f"({probe_test}: {base[probe_test]['cycles']} -> {stall_map[probe_test]['cycles']} cycles, "
+              f"bus_wait={stall_map[probe_test]['bus_wait_cycles']})."
+          )
+          PY
+
+      - name: Publish smoke & provenance summary to GitHub Step Summary
+        if: always() && hashFiles('build/picorv32/summary.md') != ''
+        run: |
+          {
+            echo "## PicoRV32 Verilator Smoke Result"
+            echo ""
+            cat build/picorv32/summary.md
+            if [ -f build/picorv32/provenance.json ]; then
+              echo ""
+              python3 platform/provenance.py summary build/picorv32/provenance.json --markdown
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload CI smoke artifacts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: picorv32-ci-smoke-report
+          if-no-files-found: warn
+          retention-days: 14
+          path: |
+            build/picorv32/results.json
+            build/picorv32/summary.csv
+            build/picorv32/summary.md
+            build/picorv32/report.html
+            build/picorv32/report_maintainer.html
+            build/picorv32/isa_probe.json
+            build/picorv32/provenance.json
+            build/picorv32/dynamic_profile.json
+
+      - name: Archive Scene-A read-only RTL snapshot (PicoRV32)
+        if: always() && hashFiles('build/picorv32/snapshots/*.tar.gz') != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: rtl-snapshot-picorv32-ef203c2b0a3f
+          if-no-files-found: warn
+          retention-days: 90
+          path: |
+            build/picorv32/provenance.json
+            build/picorv32/snapshots/rtl_snapshot_*.tar.gz
+            build/picorv32/snapshots/rtl_snapshot_*.sha256
+
+  gate-pr-core:
+    name: PR / Custom Core Leaderboard (${{ matrix.core }})
+    needs: gate-static
+    if: ${{ needs.gate-static.outputs.has_cores == 'true' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        core: ${{ fromJson(needs.gate-static.outputs.cores) }}
+    env:
+      TARGET_CORE: ${{ matrix.core }}
+      SUITE_FILE: ${{ inputs.suite_file || 'platform/suites/full.yaml' }}
+      MEM_LATENCY_INPUT: ${{ inputs.mem_latency || '0' }}
+      MEM_STALL_SEED_INPUT: ${{ inputs.mem_stall_seed || '0' }}
+      PICORV32_COMMIT: "ef203c2b0a3fb793280f5114941416c425c5b461"
+      PICORV32_DIR: "/tmp/_picorv32_local"
+      PICORV32_BUILD_DIR: "/tmp/picorv32-build"
+      PICORV32_SIM: "/tmp/picorv32-build/Vpicorv32_soc"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Parse core.yaml metadata, baseline core & toolchain requirements
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+          import yaml
+
+          core = os.environ["TARGET_CORE"]
+          if not re.match(r"^[a-z0-9][a-z0-9_]*$", core):
+              raise SystemExit(f"[SECURITY] Invalid core identifier: {core!r}")
+          baseline = "picorv32"
+          repo = Path.cwd().resolve()
+          yaml_path = repo / "cores" / core / "core.yaml"
+          build_sh = repo / "cores" / core / "adapter" / "build_sim.sh"
+
+          doc = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+          src = doc.get("source", {})
+          microarch = doc.get("microarch", {})
+
+          upstream_url = str(src.get("upstream", "")).strip()
+          commit = str(src.get("commit", "")).strip()
+          local_env = str(src.get("local_env", "")).strip()
+          default_local_dir = str(src.get("default_local_dir", f"../_{core}_local")).strip()
+
+          if not re.match(r"^https://[A-Za-z0-9.-]+/[A-Za-z0-9_./-]+$", upstream_url):
+              raise SystemExit(f"[SECURITY] Invalid upstream HTTPS URL: {upstream_url!r}")
+          if not re.match(r"^[0-9a-fA-F]{40}$", commit):
+              raise SystemExit(f"[SECURITY] Upstream commit must be a 40-char SHA: {commit!r}")
+          if local_env and not re.match(r"^[A-Z][A-Z0-9_]*_DIR$", local_env):
+              raise SystemExit(f"[SECURITY] Refusing unsafe local_env name: {local_env!r}")
+          if not re.match(r"^\.\./_[a-z0-9][a-z0-9_]*_local$", default_local_dir):
+              raise SystemExit(f"[SECURITY] Invalid default_local_dir: {default_local_dir!r}")
+
+          src_dir = (repo / default_local_dir).resolve()
+          if src_dir.parent != repo.parent or src_dir == repo:
+              raise SystemExit(f"[SECURITY] Resolved src_dir escapes sibling boundary: {src_dir}")
+
+          build_txt = build_sh.read_text(encoding="utf-8", errors="ignore")
+          lang = str(microarch.get("language", "")).strip().lower()
+          need_ghdl = "true" if (lang == "vhdl" or "ghdl" in build_txt) else "false"
+          need_fusesoc = "true" if "fusesoc" in build_txt else "false"
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as ef:
+              ef.write(f"BASELINE_CORE={baseline}\n")
+              ef.write(f"CORE_UPSTREAM={upstream_url}\n")
+              ef.write(f"CORE_COMMIT={commit}\n")
+              ef.write(f"CORE_SRC_DIR={src_dir}\n")
+              ef.write(f"NEED_GHDL={need_ghdl}\n")
+              ef.write(f"NEED_FUSESOC={need_fusesoc}\n")
+              if local_env:
+                  ef.write(f"{local_env}={src_dir}\n")
+
+          print(f"[INFO] target={core} baseline={baseline} upstream={upstream_url} commit={commit}")
+          print(f"[INFO] src_dir={src_dir} need_ghdl={need_ghdl} need_fusesoc={need_fusesoc}")
+          PY
+
+      - name: Install Verilator, RISC-V GCC & optional RTL tools
+        run: |
+          sudo apt-get update
+          PKGS="verilator gcc-riscv64-unknown-elf"
+          if [ "$NEED_GHDL" = "true" ]; then
+            PKGS="$PKGS ghdl-mcode"
+          fi
+          if [ "$NEED_FUSESOC" = "true" ]; then
+            PKGS="$PKGS libelf-dev zlib1g-dev"
+          fi
+          sudo apt-get install -y $PKGS
+          if [ "$NEED_FUSESOC" = "true" ]; then
+            pip install fusesoc packaging
+          fi
+          verilator --version
+          riscv64-unknown-elf-gcc --version | head -n 2
+
+      - name: Restore cached baseline simulator (PicoRV32)
+        id: cache-pico-base
+        if: env.BASELINE_CORE == 'picorv32'
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.PICORV32_BUILD_DIR }}
+          key: picorv32-sim-${{ runner.os }}-${{ env.PICORV32_COMMIT }}-${{ hashFiles('cores/picorv32/adapter/**', 'cores/common/**') }}
+
+      - name: Fetch pinned PicoRV32 RTL & build baseline simulator
+        if: env.BASELINE_CORE == 'picorv32' && steps.cache-pico-base.outputs.cache-hit != 'true'
+        run: |
+          rm -rf "$PICORV32_DIR"
+          git init "$PICORV32_DIR"
+          git -C "$PICORV32_DIR" remote add origin https://github.com/YosysHQ/picorv32.git
+          git -C "$PICORV32_DIR" fetch --depth 1 origin "$PICORV32_COMMIT"
+          git -C "$PICORV32_DIR" checkout FETCH_HEAD
+          bash cores/picorv32/adapter/build_sim.sh
+
+      - name: Fetch upstream RTL source for ${{ matrix.core }}
+        run: |
+          rm -rf "$CORE_SRC_DIR"
+          if [ -n "$CORE_COMMIT" ]; then
+            git init "$CORE_SRC_DIR"
+            git -C "$CORE_SRC_DIR" remote add origin "$CORE_UPSTREAM"
+            if git -C "$CORE_SRC_DIR" fetch --depth 1 origin "$CORE_COMMIT"; then
+              git -C "$CORE_SRC_DIR" checkout FETCH_HEAD
+            else
+              git -C "$CORE_SRC_DIR" fetch --unshallow origin || git -C "$CORE_SRC_DIR" fetch origin
+              git -C "$CORE_SRC_DIR" checkout "$CORE_COMMIT"
+            fi
+          else
+            git clone --depth 1 "$CORE_UPSTREAM" "$CORE_SRC_DIR"
+          fi
+          git -C "$CORE_SRC_DIR" rev-parse --short HEAD
+
+      - name: Build isolated evaluation Docker sandbox & compile simulators
+        run: |
+          INSTALL_GHDL_FLAG=0
+          if [ "$NEED_GHDL" = "true" ]; then
+            INSTALL_GHDL_FLAG=1
+          fi
+          INSTALL_GHDL="$INSTALL_GHDL_FLAG" bash docker/build_image.sh
+          if [ ! -x "$PICORV32_SIM" ]; then
+            python3 platform/sandbox.py build-sim --core picorv32 --rtl-dir "$PICORV32_DIR" --out-dir "$PICORV32_BUILD_DIR"
+          fi
+          python3 platform/sandbox.py build-sim --core "$TARGET_CORE" --rtl-dir "$CORE_SRC_DIR"
+
+      - name: Fetch private hidden performance benchmark suite (if configured)
+        env:
+          HIDDEN_BENCH_REPO: ${{ secrets.HIDDEN_BENCH_REPO }}
+          HIDDEN_BENCH_TOKEN: ${{ secrets.HIDDEN_BENCH_TOKEN }}
+        run: |
+          HIDDEN_DIR="/tmp/_priv_perf_suite"
+          rm -rf "$HIDDEN_DIR"
+          if [ -n "${HIDDEN_BENCH_REPO:-}" ] && [ -n "${HIDDEN_BENCH_TOKEN:-}" ]; then
+            echo "::add-mask::$HIDDEN_BENCH_REPO"
+            REPO_SPEC="${HIDDEN_BENCH_REPO#https://github.com/}"
+            REPO_SPEC="${REPO_SPEC%.git}"
+            git clone --depth 1 --quiet "https://x-access-token:${HIDDEN_BENCH_TOKEN}@github.com/${REPO_SPEC}.git" "$HIDDEN_DIR"
+            chmod 700 "$HIDDEN_DIR"
+            echo "HIDDEN_BENCH_DIR=$HIDDEN_DIR" >> "$GITHUB_ENV"
+            echo "[INFO] Private hidden performance suite mounted for sandboxed anti-cheat evaluation."
+          else
+            echo "[INFO] HIDDEN_BENCH_REPO/HIDDEN_BENCH_TOKEN not configured; running public L1 suite only."
+          fi
+
+      - name: Run multi-core leaderboard benchmark in network-disabled Docker sandbox (${{ matrix.core }} vs baseline)
+        id: run-leaderboard
+        run: |
+          EXTRA_MEM_ARGS=()
+          if [ "${MEM_LATENCY_INPUT:-0}" != "0" ]; then
+            EXTRA_MEM_ARGS+=(--mem-latency "$MEM_LATENCY_INPUT")
+          fi
+          if [ "${MEM_STALL_SEED_INPUT:-0}" != "0" ]; then
+            EXTRA_MEM_ARGS+=(--mem-stall-seed "$MEM_STALL_SEED_INPUT")
+          fi
+          if [ -n "${HIDDEN_BENCH_DIR:-}" ] && [ -d "${HIDDEN_BENCH_DIR:-}" ]; then
+            EXTRA_MEM_ARGS+=(--extra-bench-dir "$HIDDEN_BENCH_DIR")
+          fi
+          set +e
+          python3 platform/runner.py \
+            --compare "${BASELINE_CORE},${TARGET_CORE}" \
+            --verify-isa \
+            --suite-file "$SUITE_FILE" \
+            --sandbox docker \
+            "${EXTRA_MEM_ARGS[@]}" \
+            -j 4
+          RUNNER_RC=$?
+          set -e
+          echo "runner_rc=${RUNNER_RC}" >> "$GITHUB_OUTPUT"
+          echo "[INFO] runner.py exited with rc=${RUNNER_RC} (dual-track leaderboard proceeds to scorecard & invariant gate)"
+
+      - name: Scrub temporary private hidden benchmark directory
+        if: always()
+        run: rm -rf /tmp/_priv_perf_suite
+
+      - name: Run deterministic random bus backpressure admission check (${{ matrix.core }})
+        run: |
+          if ! grep -qE "sim_soc_base\.hpp|axi4_soc_base\.hpp|axi4_template/sim_main_|--mem-stall-seed" "cores/${TARGET_CORE}/adapter/"* 2>/dev/null; then
+            echo "[INFO] ${TARGET_CORE} 未接入共享底座总线反压接口，跳过随机反压冒烟检查。"
+            exit 0
+          fi
+          python3 platform/runner.py \
+            --core "$TARGET_CORE" \
+            --suite-file platform/suites/smoke.yaml \
+            --sandbox docker \
+            --mem-stall-seed 42 \
+            --mem-stall-max 3 \
+            --out-root "build/${TARGET_CORE}_stall" \
+            --no-html \
+            -j 4
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          core = os.environ["TARGET_CORE"]
+          stall_doc = json.loads(Path(f"build/{core}_stall/results.json").read_text(encoding="utf-8"))
+          counts = stall_doc.get("counts", {})
+          assert counts.get("PASS", 0) >= 1, f"Expected stall PASS >= 1 for {core}, got {counts}"
+          for bad in ("FAIL_WRONG_RESULT", "FAIL_COMPILE", "FAIL_SIM_ERROR", "TIMEOUT"):
+              assert counts.get(bad, 0) == 0, f"Unexpected bus-stall {bad} for {core}: {counts}"
+          print(f"[ OK ] {core} random bus backpressure admission smoke passed: {counts}")
+          PY
+
+      - name: Generate & verify Scene-A provenance and read-only RTL snapshot (${{ matrix.core }})
+        run: |
+          python3 platform/provenance.py generate \
+            --core "$TARGET_CORE" \
+            --rtl-dir "$CORE_SRC_DIR" \
+            --build-dir "build/${TARGET_CORE}" \
+            --out "build/${TARGET_CORE}/provenance.json" \
+            --snapshot-dir "build/${TARGET_CORE}/snapshots" \
+            --strict
+          python3 platform/provenance.py verify "build/${TARGET_CORE}/provenance.json" \
+            --rtl-dir "$CORE_SRC_DIR" \
+            --check-workspace \
+            --check-artifacts \
+            --require-snapshot
+          CMP_JSON="build/compare_${BASELINE_CORE}_vs_${TARGET_CORE}.json"
+          if [ -f "$CMP_JSON" ]; then
+            python3 platform/report.py --compare-json "$CMP_JSON" -o build/report.html
+          fi
+          if [ -f "build/${TARGET_CORE}/results.json" ]; then
+            python3 platform/report.py --results-json "build/${TARGET_CORE}/results.json" -o "build/${TARGET_CORE}/report.html"
+          fi
+
+      - name: Generate contestant PR scorecard & publish to Step Summary
+        if: always()
+        run: |
+          CMP_JSON="build/compare_${BASELINE_CORE}_vs_${TARGET_CORE}.json"
+          if [ -f "$CMP_JSON" ]; then
+            RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            PROV_ARGS=()
+            if [ -f "build/${TARGET_CORE}/provenance.json" ]; then
+              PROV_ARGS+=(--provenance "build/${TARGET_CORE}/provenance.json")
+            fi
+            python3 scripts/format_pr_scorecard.py \
+              --compare-json "$CMP_JSON" \
+              --core "$TARGET_CORE" \
+              --isa-probe "build/${TARGET_CORE}/isa_probe.json" \
+              "${PROV_ARGS[@]}" \
+              --run-url "$RUN_URL" \
+              --artifact-name "${TARGET_CORE}-ci-leaderboard-report" \
+              --out "build/${TARGET_CORE}/pr_scorecard.md"
+            cat "build/${TARGET_CORE}/pr_scorecard.md" >> "$GITHUB_STEP_SUMMARY"
+          elif [ -f "build/${TARGET_CORE}/summary.md" ]; then
+            {
+              echo "## ${TARGET_CORE} Verilator Result"
+              echo ""
+              cat "build/${TARGET_CORE}/summary.md"
+              if [ -f "build/${TARGET_CORE}/provenance.json" ]; then
+                echo ""
+                python3 platform/provenance.py summary "build/${TARGET_CORE}/provenance.json" --markdown
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Post or update PR leaderboard scorecard comment
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+          from pathlib import Path
+
+          core = os.environ["TARGET_CORE"]
+          card_path = Path("build") / core / "pr_scorecard.md"
+          token = os.environ.get("GH_TOKEN", "")
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          pr_num = os.environ.get("PR_NUMBER", "")
+          if not (card_path.is_file() and token and repo and pr_num):
+              print("[INFO] Skipping PR comment (missing scorecard, token, or PR number).")
+              raise SystemExit(0)
+
+          body = card_path.read_text(encoding="utf-8")
+          marker = f"<!-- riscv-eval-scorecard:{core} -->"
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "riscv-eval-platform-ci",
+          }
+
+          list_url = f"https://api.github.com/repos/{repo}/issues/{pr_num}/comments?per_page=100"
+          req = urllib.request.Request(list_url, headers=headers)
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              comments = json.loads(resp.read().decode("utf-8"))
+
+          existing_id = None
+          for c in comments:
+              if marker in (c.get("body") or ""):
+                  existing_id = c["id"]
+                  break
+
+          payload = json.dumps({"body": body}).encode("utf-8")
+          if existing_id:
+              upd_url = f"https://api.github.com/repos/{repo}/issues/comments/{existing_id}"
+              upd_req = urllib.request.Request(upd_url, data=payload, headers={**headers, "Content-Type": "application/json"}, method="PATCH")
+              with urllib.request.urlopen(upd_req, timeout=20) as resp:
+                  print(f"[ OK ] Updated PR #{pr_num} scorecard comment #{existing_id} (HTTP {resp.status}).")
+          else:
+              post_url = f"https://api.github.com/repos/{repo}/issues/{pr_num}/comments"
+              post_req = urllib.request.Request(post_url, data=payload, headers={**headers, "Content-Type": "application/json"}, method="POST")
+              with urllib.request.urlopen(post_req, timeout=20) as resp:
+                  print(f"[ OK ] Posted new scorecard comment on PR #{pr_num} (HTTP {resp.status}).")
+          PY
+
+      - name: Upload ${{ matrix.core }} CI leaderboard artifacts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.core }}-ci-leaderboard-report
+          if-no-files-found: warn
+          retention-days: 14
+          path: |
+            build/report.html
+            build/compare_*.json
+            build/compare_*.md
+            build/${{ matrix.core }}/results.json
+            build/${{ matrix.core }}/summary.csv
+            build/${{ matrix.core }}/summary.md
+            build/${{ matrix.core }}/report.html
+            build/${{ matrix.core }}/isa_probe.json
+            build/${{ matrix.core }}/provenance.json
+            build/${{ matrix.core }}/pr_scorecard.md
+
+      - name: Archive Scene-A read-only RTL snapshot (${{ matrix.core }})
+        if: always() && hashFiles('build/*/snapshots/*.tar.gz') != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: rtl-snapshot-${{ matrix.core }}
+          if-no-files-found: warn
+          retention-days: 90
+          path: |
+            build/${{ matrix.core }}/provenance.json
+            build/${{ matrix.core }}/snapshots/rtl_snapshot_*.tar.gz
+            build/${{ matrix.core }}/snapshots/rtl_snapshot_*.sha256
+
+      - name: Verify ISA probe, Scene-A provenance, invariants & offline HTML for ${{ matrix.core }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          core = os.environ["TARGET_CORE"]
+          baseline = os.environ["BASELINE_CORE"]
+          out_dir = Path("build") / core
+
+          res = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+          counts = res.get("counts", {})
+          assert counts.get("PASS", 0) >= 1, f"Expected at least 1 PASS, got {counts}"
+          for bad in ("FAIL_COMPILE", "FAIL_SIM_ERROR", "TIMEOUT"):
+              assert counts.get(bad, 0) == 0, f"Unexpected {bad}: {counts}"
+
+          probe = json.loads((out_dir / "isa_probe.json").read_text(encoding="utf-8"))
+          assert probe.get("status") in ("VERIFIED", "WARN_UNDECLARED"), (
+              f"ISA probe failed for {core}: {probe.get('status')}"
+          )
+
+          prov = json.loads((out_dir / "provenance.json").read_text(encoding="utf-8"))
+          assert prov.get("attestation_status") == "verified_ci", (
+              f"Unexpected provenance attestation_status for {core}: {prov.get('attestation_status')}"
+          )
+          assert prov.get("upstream_rtl", {}).get("commit_verified") is True, (
+              f"Upstream commit not verified for {core}"
+          )
+          assert isinstance(prov.get("snapshot"), dict) and prov["snapshot"].get("archive_sha256"), (
+              f"Missing read-only RTL snapshot metadata for {core}"
+          )
+
+          cmp_path = Path("build") / f"compare_{baseline}_vs_{core}.json"
+          assert cmp_path.is_file(), f"Missing comparison leaderboard JSON: {cmp_path}"
+          cmp_doc = json.loads(cmp_path.read_text(encoding="utf-8"))
+          lb_map = {e["core"]: e for e in cmp_doc.get("leaderboard", [])}
+          assert core in lb_map, f"Target core {core} missing from leaderboard"
+          entry = lb_map[core]
+
+          html_path = Path("build") / "report.html"
+          assert html_path.is_file(), "Missing multi-core leaderboard build/report.html"
+          html = html_path.read_text(encoding="utf-8")
+          assert not re.search(r"<(script|link)[^>]*(src|href)=[\"']https?://", html, re.I), "External CDN tag detected!"
+          script_tags = re.findall(r"<script([^>]*)>(.*?)</script>", html, re.S | re.I)
+          js_blocks = []
+          for attrs, body in script_tags:
+              if re.search(r'type=["\']application/json["\']', attrs, re.I):
+                  json.loads(body)
+              else:
+                  js_blocks.append(body)
+          with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as tf:
+              tf.write("\n".join(js_blocks))
+              js_path = tf.name
+          subprocess.run(["node", "--check", js_path], check=True)
+          print(
+              f"[ OK ] {core} vs {baseline}: counts={counts}, isa_probe={probe.get('status')}, "
+              f"cert={entry.get('certification')}, composite={entry.get('composite_score')}, "
+              f"perf={entry.get('perf_score')}, comp={entry.get('compliance_score')}, offline HTML verified."
+          )
+          PY

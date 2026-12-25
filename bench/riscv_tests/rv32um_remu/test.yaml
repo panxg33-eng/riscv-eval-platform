@@ -1,0 +1,28 @@
+schema_version: 1
+name: rv32um_remu
+suite: isa
+description: riscv-tests RV32UM REMU 合规测试（无符号取余含除零边界，消除 CoreMark 盲区与 Embench 脆性）
+source:
+  files: [rv32um_remu.S]
+  upstream: "riscv-tests@5cb0e0f (isa/rv32um/remu.S)"
+  license: BSD-3-Clause
+isa:
+  march: rv32im_zicsr_zifencei
+  mabi: ilp32
+  requires: [I, M]
+build:
+  opt: O0
+target:
+  halt_mechanism: sim_ctrl
+run:
+  max_cycles: 500000
+check:
+  mode: uart_regex
+  pass_regex: '^RESULT: PASS$'
+  fail_regex: '^(RESULT: FAIL|TRAP_MCAUSE=)'
+metrics:
+  cycles_regex: '^CYCLES=([0-9A-Fa-f]+)$'
+  instret_regex: '^INSTRET=([0-9A-Fa-f]+)$'
+coverage:
+  instructions: [remu]
+  dimensions: [mul_div, corner_case]
