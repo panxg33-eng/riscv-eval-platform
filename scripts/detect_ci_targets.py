@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""scripts/detect_ci_targets.py -- CI 变更路径分析器（按需触发 gate-rtl-smoke 与 PR 新核检测）
+"""scripts/detect_ci_targets.py -- CI 变更路径分析器（按需触发 gate-rtl-smoke 与 PR/合入核检测）
 
 职责：
   1. 根据 GitHub Actions 事件类型（push / pull_request / workflow_dispatch）与变更文件路径，
      决定是否需要运行平台公共基线冒烟 `gate-rtl-smoke`（PicoRV32 + Verilator）：
-       - `push` 事件：固定触发（守护 main 分支）；
        - `workflow_dispatch`：留空或指定 `picorv32` 时触发，手动指定其他核时跳过重复冒烟；
-       - `pull_request`：仅当改动触及平台公共代码/测试库/底座/CI/单测/PicoRV32 时触发；
-         纯新增/修改单个新核的 PR（仅改 `cores/<新核>/`、`flow/run_<新核>.sh` 或文档）跳过重复的 PicoRV32 冒烟，
-         仅执行对应的 `gate-pr-core`。
-  2. 检测 PR 或手动触发涉及的新核/修改核，核验其 `core.yaml`、`adapter/build_sim.sh`、`run_script` 与
+       - `pull_request` / `push`：按变更路径精准判定——仅当改动触及平台公共代码/测试库/底座/CI/单测/PicoRV32 时触发；
+         纯新增/修改或合入单个参赛核（仅改 `cores/<新核>/`、`flow/run_<新核>.sh`、`THIRD_PARTY_NOTICES.md` 或文档）
+         跳过重复的 PicoRV32 冒烟，直接执行对应的 `gate-pr-core`；
+         当 `push` 为首次初始化推送或无法解析 `before..HEAD` 差异时，安全回退为执行 PicoRV32 基线冒烟。
+  2. 检测 PR、合入 main 的 push 或手动触发涉及的新核/修改核，核验其 `core.yaml`、`adapter/build_sim.sh`、`run_script` 与
      `source.upstream` 完整性，输出 `has_cores` 与 `cores` JSON 矩阵供 `gate-pr-core` 使用。
 """
 
@@ -69,17 +69,49 @@ def _git_pr_changed_files(repo_root: Path, base_ref: str) -> list[str] | None:
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
+def _git_push_changed_files(repo_root: Path, push_before: str) -> list[str] | None:
+    """获取 push 事件相对 push_before 的变更文件列表；首次推送或无法解析时返回 None 以便安全回退。"""
+    before = (push_before or "").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", before) or before == "0" * 40:
+        return None
+    exists = subprocess.run(
+        ["git", "cat-file", "-e", f"{before}^{{commit}}"],
+        cwd=repo_root,
+        capture_output=True,
+        check=False,
+    )
+    if exists.returncode != 0:
+        subprocess.run(
+            ["git", "fetch", "--no-tags", "--depth=1", "origin", before],
+            cwd=repo_root,
+            capture_output=True,
+            check=False,
+        )
+    proc = subprocess.run(
+        ["git", "diff", "--name-only", f"{before}..HEAD"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
 def detect_ci_targets(
     repo_root: Path,
     event: str,
     base_ref: str = "",
     manual_core: str = "",
     changed_files: list[str] | None = None,
+    push_before: str = "",
 ) -> dict[str, Any]:
     """计算 CI 门禁输出：need_smoke、has_cores、cores、notes 与 smoke_reason。"""
     event = (event or "").strip()
     base_ref = (base_ref or "").strip()
     manual_core = (manual_core or "").strip()
+    push_before = (push_before or "").strip()
 
     candidates: list[str] = []
     notes: list[str] = []
@@ -96,24 +128,28 @@ def detect_ci_targets(
             need_smoke = False
             smoke_reason = f"手动指定单核 `{manual_core}`，跳过重复的 PicoRV32 基线冒烟，仅执行 `gate-pr-core`"
             candidates.append(manual_core)
-    elif event == "pull_request":
+    elif event in ("pull_request", "push"):
         diff_files = changed_files
-        if diff_files is None and base_ref:
-            diff_files = _git_pr_changed_files(repo_root, base_ref)
+        if diff_files is None:
+            if event == "pull_request" and base_ref:
+                diff_files = _git_pr_changed_files(repo_root, base_ref)
+            elif event == "push" and push_before:
+                diff_files = _git_push_changed_files(repo_root, push_before)
 
+        evt_label = "PR" if event == "pull_request" else "Push"
         if diff_files is None:
             need_smoke = True
-            smoke_reason = "无法获取 PR diff 文件清单，安全回退为执行 PicoRV32 基线冒烟"
+            smoke_reason = f"无法获取 {evt_label} diff 文件清单（或首次初始化推送），安全回退为执行 PicoRV32 基线冒烟"
         else:
             smoke_hits = [f for f in diff_files if is_smoke_trigger_path(f)]
             if smoke_hits:
                 need_smoke = True
                 sample = ", ".join(f"`{p}`" for p in smoke_hits[:3])
                 more = f" 等 {len(smoke_hits)} 个文件" if len(smoke_hits) > 3 else ""
-                smoke_reason = f"PR 触及平台公共/基线路径（{sample}{more}），执行 PicoRV32 基线冒烟"
+                smoke_reason = f"{evt_label} 触及平台公共/基线路径（{sample}{more}），执行 PicoRV32 基线冒烟"
             else:
                 need_smoke = False
-                smoke_reason = "PR 未触及平台公共代码/测试库/底座/PicoRV32，按需跳过重复的 PicoRV32 基线冒烟"
+                smoke_reason = f"{evt_label} 未触及平台公共代码/测试库/底座/PicoRV32，按需跳过重复的 PicoRV32 基线冒烟"
 
             found: set[str] = set()
             for line in diff_files:
@@ -131,7 +167,7 @@ def detect_ci_targets(
                 candidates.append(c)
     else:
         need_smoke = True
-        smoke_reason = f"`{event or 'push'}` 事件固定执行 PicoRV32 基线冒烟以守护主干"
+        smoke_reason = f"`{event or 'unknown'}` 事件默认执行 PicoRV32 基线冒烟以守护主干"
 
     notes.insert(0, f"- **基线冒烟判定 (`need_smoke={str(need_smoke).lower()}`)**：{smoke_reason}。")
 
@@ -184,6 +220,7 @@ def main() -> int:
         event=os.environ.get("EVENT_NAME", ""),
         base_ref=os.environ.get("BASE_REF", ""),
         manual_core=os.environ.get("MANUAL_CORE", ""),
+        push_before=os.environ.get("PUSH_BEFORE", ""),
     )
 
     need_smoke_str = "true" if res["need_smoke"] else "false"

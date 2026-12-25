@@ -49,6 +49,7 @@ def render_scorecard(
     provenance_doc: dict[str, Any] | None = None,
     run_url: str = "",
     artifact_name: str = "",
+    comment_marker: str = "",
 ) -> str:
     baseline = cmp_doc.get("baseline", "")
     leaderboard = cmp_doc.get("leaderboard", [])
@@ -133,24 +134,46 @@ def render_scorecard(
             f"`rtl_tree_sha256={str(up.get('rtl_tree_sha256', ''))[:12]}...`{snap_s}）"
         )
 
+    perf_basis = target_lb.get("perf_basis") or ("perf_bench" if perf_rows else "all_common_fallback")
+    is_perf_fallback = (len(perf_rows) == 0) or (perf_basis != "perf_bench")
+    marker_line = comment_marker.strip() or f"<!-- riscv-eval-scorecard:{target_core} -->"
+    if is_perf_fallback:
+        heading = f"## 📋 PR 初审评测成绩单：`{target_core}` ({target_lb.get('display_name', target_core)})"
+        composite_label = "**综合参考分 (`Composite`, 功能集回退)**"
+        composite_note = "基于公开功能集周期比回退估算（未含私有性能基准，非正式总榜分）"
+        perf_note = f"未挂载性能基准组（`0` 项），暂按公开功能集公共周期比回退参考（本核 {perf_ratio_s}）"
+        density_note = "未挂载性能基准组，暂按基线 `100.0` 默认占位（非正式密度分）"
+        stage_notice = [
+            "",
+            "> ℹ️ **评测阶段说明**：本次运行未挂载私有性能基准集（性能组 `0` 项，例如外部 Fork PR 阶段出于防作弊隔离不注入私有 Secrets）。下表综合分与速度分仅为基于公开 L1 功能测试周期比的**初审回退参考分**，不代表正式性能总榜成绩；PR 经审核并入 `main` 后，平台将自动挂载私有性能基准集运行完整正式打榜并回帖正式成绩单。",
+        ]
+    else:
+        heading = f"## 🏆 自动打榜评测成绩单：`{target_core}` ({target_lb.get('display_name', target_core)})"
+        composite_label = "**综合总分 (`Composite`)**"
+        composite_note = "`65% 同频速度 + 25% 功能合规 + 10% 代码密度`（超 `100` 即优于基线）"
+        perf_note = f"严格基于 `{len(perf_rows)}` 项性能组几何平均周期比（本核 {perf_ratio_s}，越低越快）"
+        density_note = "性能组 `.text` 字节数几何平均反比"
+        stage_notice = []
+
     lines: list[str] = [
-        f"<!-- riscv-eval-scorecard:{target_core} -->",
-        f"## 🏆 自动打榜评测成绩单：`{target_core}` ({target_lb.get('display_name', target_core)})",
+        marker_line,
+        heading,
         "",
         f"- **对比基线核**：`{baseline}`（{base_lb.get('display_name', baseline) if base_lb else baseline}，基线标杆 = `100.0 分` / `1.00x`）",
         f"- **标准榜归属分榜**：`{std_cls}` 标准榜（统一 `-O2` 编译 · 统一 MMIO `TIMER_MTIME` 计时）",
         f"- **硬件 ISA 探针**：{probe_str}",
         *([prov_header_line] if prov_header_line else []),
         f"- **合规认证与上榜状态**：{cert_badge}",
+        *stage_notice,
         "",
         "### 一、总分总览（明确满分与基线标杆）",
         "",
         "| 评测维度 | 本次得分 | 满分 / 参考标杆 | 评分规则与结果解读 |",
         "| :--- | :---: | :---: | :--- |",
-        f"| **综合总分 (`Composite`)** | {_fmt_score_vs_100(target_lb.get('composite_score'))} | 基线 `{baseline}` = **`100.0`** | `65% 同频速度 + 25% 功能合规 + 10% 代码密度`（超 `100` 即优于基线） |",
-        f"| **同频速度分 (`Perf`)** | {_fmt_score_vs_100(target_lb.get('perf_score'))} | 基线 `{baseline}` = **`100.0`**（无上限） | 严格基于 `{len(perf_rows)}` 项性能组几何平均周期比（本核 {perf_ratio_s}，越低越快） |",
+        f"| {composite_label} | {_fmt_score_vs_100(target_lb.get('composite_score'))} | 基线 `{baseline}` = **`100.0`** | {composite_note} |",
+        f"| **同频速度分 (`Perf`)** | {_fmt_score_vs_100(target_lb.get('perf_score'))} | 基线 `{baseline}` = **`100.0`**（无上限） | {perf_note} |",
         f"| **功能合规分 (`Comp`)** | {_fmt_score_vs_100(target_lb.get('compliance_score'), is_capped_100=True)} | **满分 `100.0 / 100`** | L1 兼容功能测试 `{func_pass_cnt} / {func_compat_den}` 通过（每项满分 `1/1`，必须 100% 通过方可正式上榜） |",
-        f"| **代码密度分 (`Density`)** | {_fmt_score_vs_100(target_lb.get('code_density_score'))} | 基线 `{baseline}` = **`100.0`**（越高越紧凑） | 性能组 `.text` 字节数几何平均反比 |",
+        f"| **代码密度分 (`Density`)** | {_fmt_score_vs_100(target_lb.get('code_density_score'))} | 基线 `{baseline}` = **`100.0`**（越高越紧凑） | {density_note} |",
         f"| {cm_row_lbl} | {_fmt_cm(target_lb)} | 基线 `{baseline}` = {_fmt_cm(base_lb)} `CoreMark/MHz` | MMIO 计时周期级仿真估算值（非 EEMBC ≥10s 官方申报成绩） |",
         *(
             [
@@ -337,6 +360,7 @@ def main() -> int:
     ap.add_argument("--provenance", type=Path, default=None, help="可选：build/<core>/provenance.json 路径（场景 A 溯源证明）")
     ap.add_argument("--run-url", default="", help="可选：GitHub Actions Run URL")
     ap.add_argument("--artifact-name", default="", help="可选：上传的 Artifact 名称")
+    ap.add_argument("--comment-marker", default="", help="可选：PR 评论去重 HTML 注释标记（默认 <!-- riscv-eval-scorecard:<core> -->）")
     ap.add_argument("--out", type=Path, default=None, help="可选：输出 Markdown 文件路径（默认打印到 stdout）")
     args = ap.parse_args()
 
@@ -355,6 +379,7 @@ def main() -> int:
         provenance_doc=prov_doc,
         run_url=args.run_url,
         artifact_name=args.artifact_name,
+        comment_marker=args.comment_marker,
     )
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)

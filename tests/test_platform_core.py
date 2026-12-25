@@ -62,10 +62,89 @@ class TestCIDetectTargets(unittest.TestCase):
             (root / "flow" / f"run_{core}.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
         return root
 
-    def test_push_always_runs_smoke(self) -> None:
+    def test_push_without_before_falls_back_to_smoke(self) -> None:
         res = ci_detect.detect_ci_targets(REPO_ROOT, event="push")
         self.assertTrue(res["need_smoke"])
         self.assertFalse(res["has_cores"])
+
+        res_zero = ci_detect.detect_ci_targets(REPO_ROOT, event="push", push_before="0" * 40)
+        self.assertTrue(res_zero["need_smoke"])
+        self.assertFalse(res_zero["has_cores"])
+
+    def test_push_merged_pure_core_skips_smoke_and_triggers_core(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ci_detect_push_core_") as td:
+            mock_repo = self._make_mock_repo(Path(td), ["demo_axi4"])
+            res = ci_detect.detect_ci_targets(
+                mock_repo,
+                event="push",
+                changed_files=[
+                    "cores/demo_axi4/core.yaml",
+                    "cores/demo_axi4/adapter/demo_axi4_soc.sv",
+                    "flow/run_demo_axi4.sh",
+                    "THIRD_PARTY_NOTICES.md",
+                ],
+            )
+            self.assertFalse(res["need_smoke"])
+            self.assertTrue(res["has_cores"])
+            self.assertEqual(res["runnable_cores"], ["demo_axi4"])
+
+    def test_push_platform_change_triggers_smoke_only(self) -> None:
+        res = ci_detect.detect_ci_targets(
+            REPO_ROOT,
+            event="push",
+            changed_files=["platform/runner.py", ".github/workflows/ci.yml"],
+        )
+        self.assertTrue(res["need_smoke"])
+        self.assertFalse(res["has_cores"])
+
+    def test_push_docs_only_skips_smoke_and_core(self) -> None:
+        res = ci_detect.detect_ci_targets(
+            REPO_ROOT,
+            event="push",
+            changed_files=["README.md", "history/leaderboard_history.jsonl"],
+        )
+        self.assertFalse(res["need_smoke"])
+        self.assertFalse(res["has_cores"])
+
+    def test_push_git_diff_before_to_head(self) -> None:
+        import os
+        import subprocess
+
+        with tempfile.TemporaryDirectory(prefix="ci_detect_push_git_") as td:
+            repo = Path(td)
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            (repo / "README.md").write_text("init\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, env=git_env, check=True)
+            c1 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            # 模拟合并纯参赛核 PR：只改动 cores/<core>/ 与 flow/run_<core>.sh
+            self._make_mock_repo(repo, ["demo_push"])
+            subprocess.run(["git", "add", "cores/demo_push", "flow/run_demo_push.sh"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "merge demo_push"], cwd=repo, env=git_env, check=True)
+            c2 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            res_core = ci_detect.detect_ci_targets(repo, event="push", push_before=c1)
+            self.assertFalse(res_core["need_smoke"])
+            self.assertTrue(res_core["has_cores"])
+            self.assertEqual(res_core["runnable_cores"], ["demo_push"])
+
+            # 模拟维护者本地修改平台核心代码并 push
+            (repo / "platform").mkdir(exist_ok=True)
+            (repo / "platform" / "runner.py").write_text("# changed\n", encoding="utf-8")
+            subprocess.run(["git", "add", "platform/runner.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "update platform"], cwd=repo, env=git_env, check=True)
+
+            res_plat = ci_detect.detect_ci_targets(repo, event="push", push_before=c2)
+            self.assertTrue(res_plat["need_smoke"])
+            self.assertFalse(res_plat["has_cores"])
 
     def test_workflow_dispatch_empty_or_picorv32_runs_smoke(self) -> None:
         res_empty = ci_detect.detect_ci_targets(REPO_ROOT, event="workflow_dispatch", manual_core="")
@@ -489,6 +568,34 @@ class TestSceneAProvenance(unittest.TestCase):
             )
             self.assertIn("场景 A 可信溯源", card)
             self.assertIn(doc1["snapshot"]["archive_filename"], card)
+            self.assertIn("初审回退参考分", card)
+            self.assertIn("未挂载私有性能基准集", card)
+
+            formal_card = pr_scorecard.render_scorecard(
+                cmp_doc={
+                    "baseline": "picorv32",
+                    "leaderboard": [
+                        {"core": "picorv32", "display_name": "PicoRV32", "isa_profile": "RV32IMC", "rank": 2, "certification": "CERTIFIED", "perf_basis": "perf_bench", "composite_score": 100.0, "perf_score": 100.0, "compliance_score": 100.0, "code_density_score": 100.0, "cycle_ratio_all_common": 1.0, "avg_cpi": 4.2, "func_total_count": 28, "func_skip_count": 0, "func_pass_count": 28},
+                        {"core": "ibex", "display_name": "Ibex", "isa_profile": "RV32IMC", "rank": 1, "certification": "CERTIFIED", "perf_basis": "perf_bench", "composite_score": 180.0, "perf_score": 220.0, "compliance_score": 100.0, "code_density_score": 120.0, "cycle_ratio_all_common": 0.45, "avg_cpi": 1.5, "func_total_count": 28, "func_skip_count": 0, "func_pass_count": 28},
+                    ],
+                    "rows": [
+                        {
+                            "name": "coremark_o2",
+                            "suite": "bench",
+                            "visibility": "hidden",
+                            "picorv32": {"status": "PASS", "cycles": 200000, "cpi": 4.2},
+                            "ibex": {"status": "PASS", "cycles": 90000, "cpi": 1.5},
+                            "cycle_ratios": {"ibex": 0.45},
+                            "item_scores": {"ibex": 222.2},
+                        }
+                    ],
+                },
+                target_core="ibex",
+                comment_marker="<!-- riscv-eval-scorecard-formal:ibex -->",
+            )
+            self.assertIn("<!-- riscv-eval-scorecard-formal:ibex -->", formal_card)
+            self.assertIn("综合总分 (`Composite`)", formal_card)
+            self.assertNotIn("初审回退参考分", formal_card)
 
     def test_commit_mismatch_and_dirty_repo_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as td:
