@@ -601,6 +601,10 @@ jobs:
           assert counts.get("PASS", 0) >= 1, f"Expected stall PASS >= 1 for {core}, got {counts}"
           for bad in ("FAIL_WRONG_RESULT", "FAIL_COMPILE", "FAIL_SIM_ERROR", "TIMEOUT"):
               assert counts.get(bad, 0) == 0, f"Unexpected bus-stall {bad} for {core}: {counts}"
+          pass_rows = [r for r in stall_doc.get("results", []) if r.get("status") == "PASS"]
+          assert any((r.get("bus_wait_cycles") or 0) > 0 for r in pass_rows), (
+              f"Expected positive bus_wait_cycles under --mem-stall-seed 42 for {core}, got {[r.get('bus_wait_cycles') for r in pass_rows]}"
+          )
           print(f"[ OK ] {core} random bus backpressure admission smoke passed: {counts}")
           PY
 
@@ -840,3 +844,30 @@ jobs:
               f"perf={entry.get('perf_score')}, comp={entry.get('compliance_score')}, offline HTML verified."
           )
           PY
+
+  gate-verdict:
+    name: CI Gate Verdict
+    if: always()
+    needs: [gate-static, gate-rtl-smoke, gate-pr-core]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce upstream static, smoke & dynamic core matrix gates
+        env:
+          RES_STATIC: ${{ needs.gate-static.result }}
+          RES_SMOKE: ${{ needs.gate-rtl-smoke.result }}
+          RES_CORE: ${{ needs.gate-pr-core.result }}
+        run: |
+          echo "[INFO] Gate results: gate-static=${RES_STATIC}, gate-rtl-smoke=${RES_SMOKE}, gate-pr-core=${RES_CORE}"
+          if [ "$RES_STATIC" != "success" ]; then
+            echo "[FAIL] gate-static did not succeed (${RES_STATIC})" >&2
+            exit 1
+          fi
+          if [ "$RES_SMOKE" != "success" ] && [ "$RES_SMOKE" != "skipped" ]; then
+            echo "[FAIL] gate-rtl-smoke failed (${RES_SMOKE})" >&2
+            exit 1
+          fi
+          if [ "$RES_CORE" != "success" ] && [ "$RES_CORE" != "skipped" ]; then
+            echo "[FAIL] gate-pr-core matrix failed (${RES_CORE})" >&2
+            exit 1
+          fi
+          echo "[ OK ] All required CI gates succeeded."

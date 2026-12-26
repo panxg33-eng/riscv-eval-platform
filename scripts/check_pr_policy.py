@@ -105,6 +105,12 @@ FORGED_HOST_OBFUSCATED_RE = re.compile(
 SIM_MAIN_FORBIDDEN_IO_RE = re.compile(
     r"\b(printf|fprintf|sprintf|snprintf|puts|fputs|putchar|cout|cerr|ofstream|fopen|system|popen|exec[lv]|fork)\b"
 )
+RTL_FORBIDDEN_PRIMITIVE_RE = re.compile(
+    r"(\$c(?:32|64)?\s*\(|\b(?:import|export)\s+\"DPI(?:-C)?\"|\$system\s*\("
+    r"|\$(?:fopen|fclose|fdump|fgets|fscanf|fread|fwrite|fdisplay|fstrobe|fmonitor|readmem[bh]|writemem[bh])\b"
+    r"|verilator[\s_]+public)"
+)
+RTL_UNSAFE_INCLUDE_RE = re.compile(r"`include\s+[\"<]([^\">]+)[\">]")
 
 PROTECTED_PREFIXES = (
     ".github/",
@@ -352,6 +358,20 @@ def check_core_directory(
                     uses_shared_base = True
             elif any(k in txt for k in ("axi4_soc_base.hpp", "sim_soc_base.hpp", "axi4_template/sim_main_")):
                 uses_shared_base = True
+            if fp.suffix.lower() in ALLOWED_RTL_FILELIST_EXTS:
+                no_blk = re.sub(r"/\*.*?\*/", " ", txt, flags=re.S)
+                no_cmt = re.sub(r"//[^\n]*", "", no_blk)
+                m_prim = RTL_FORBIDDEN_PRIMITIVE_RE.search(no_cmt)
+                if m_prim:
+                    errors.append(
+                        f"{rel_fp}: 严禁在 RTL 源码中使用宿主机代码/文件交互原语 '{m_prim.group(0)}'"
+                    )
+                for m_inc in RTL_UNSAFE_INCLUDE_RE.finditer(no_cmt):
+                    inc_t = m_inc.group(1).strip()
+                    if inc_t.startswith(("/", "\\")) or ".." in Path(inc_t).parts:
+                        errors.append(
+                            f"{rel_fp}: 严禁在 RTL `include 中使用绝对路径或上级目录穿越 '{inc_t}'"
+                        )
             for marker in FORGED_HOST_MARKERS:
                 if marker in txt:
                     errors.append(
@@ -368,7 +388,30 @@ def check_core_directory(
     elif is_new_pr_core:
         errors.append(f"cores/{core_name}/adapter/: 缺少 adapter/ 目录与纯声明式 rtl_files.f")
 
-    # 3. sw/ 计时器读取防缩放篡改审计
+    run_script_rel = str((doc.get("sim") or {}).get("run_script", "")).strip()
+    uses_platform_axi4_runner = (run_script_rel == "flow/run_axi4_core.sh") or is_new_pr_core
+
+    # 2.5 声明式 AXI4 参评核目录白名单（强制统一使用受保护 cores/common/sw/，严禁提交自定义 sw/ 或非硬件源码）
+    if uses_platform_axi4_runner:
+        for entry in sorted(core_dir.rglob("*")):
+            if not entry.is_file():
+                continue
+            rel_inside = entry.relative_to(core_dir).as_posix()
+            rel_repo = entry.relative_to(repo_root).as_posix()
+            if rel_inside in ("core.yaml", "README.md", "adapter/rtl_files.f"):
+                continue
+            if rel_inside.startswith("adapter/") and entry.suffix.lower() in ALLOWED_RTL_FILELIST_EXTS:
+                continue
+            if rel_inside.startswith("sw/"):
+                errors.append(
+                    f"{rel_repo}: 参赛核禁止提交自定义 sw/ 裸机运行时（平台统一强制使用受保护的 cores/common/sw/）"
+                )
+            elif not rel_inside.startswith("adapter/"):
+                errors.append(
+                    f"{rel_repo}: 参赛核目录仅允许包含 core.yaml、README.md 与 adapter/ 硬件包装文件"
+                )
+
+    # 3. 兼容内置基线核 sw/ 计时器读取防缩放篡改审计
     sw_dir = core_dir / "sw"
     if sw_dir.is_dir():
         for fp in sorted(sw_dir.rglob("*")):
@@ -389,8 +432,28 @@ def check_core_directory(
                         f"{fp.relative_to(repo_root).as_posix()}: 检测到对硬件计时器读数的疑似位移/除法缩放篡改"
                     )
 
-    # 4. sim.run_script 入口受控性与编译公平性检查
-    run_script_rel = str((doc.get("sim") or {}).get("run_script", "")).strip()
+    # 4. sim.log_file / sim.timeout_regex / sim.run_script 入口受控性与编译公平性检查
+    sim_cfg = doc.get("sim") or {}
+    log_file_cfg = str(sim_cfg.get("log_file", "")).strip()
+    if not log_file_cfg or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", log_file_cfg) or ".." in log_file_cfg:
+        errors.append(
+            f"cores/{core_name}/core.yaml: sim.log_file='{log_file_cfg}' 非法（仅允许无路径分隔符的安全文件名）"
+        )
+
+    timeout_rx_cfg = str(sim_cfg.get("timeout_regex", "")).strip()
+    expected_std_timeout_rx = r"Simulation timeout of \d+ cycles reached"
+    if not timeout_rx_cfg or len(timeout_rx_cfg) > 128:
+        errors.append(f"cores/{core_name}/core.yaml: sim.timeout_regex 缺失或超长 (>128)")
+    else:
+        try:
+            re.compile(timeout_rx_cfg)
+        except re.error as exc:
+            errors.append(f"cores/{core_name}/core.yaml: sim.timeout_regex 正则语法非法 ({exc})")
+        if uses_platform_axi4_runner and timeout_rx_cfg != expected_std_timeout_rx:
+            errors.append(
+                f"cores/{core_name}/core.yaml: 平台受控 AXI4 参评核 sim.timeout_regex 必须固定为 '{expected_std_timeout_rx}'（当前为 '{timeout_rx_cfg}'）"
+            )
+
     if run_script_rel:
         if is_new_pr_core and run_script_rel != "flow/run_axi4_core.sh":
             errors.append(

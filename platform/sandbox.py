@@ -26,6 +26,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -237,6 +238,7 @@ VIOLATION_FSIZE = "SANDBOX_FSIZE"
 VIOLATION_DISK = "SANDBOX_DISK"
 VIOLATION_PIDS = "SANDBOX_PIDS"
 VIOLATION_ROFS = "SANDBOX_ROFS"
+VIOLATION_SYMLINK = "SANDBOX_SYMLINK"
 
 
 def parse_size_to_bytes(spec: str) -> int:
@@ -423,6 +425,8 @@ def classify_sandbox_violation(
 
     if oom_killed:
         return VIOLATION_OOM, f"[{VIOLATION_OOM}] sandbox quota exceeded: memory limit (OOMKilled, rc={returncode})"
+    if returncode == 154 or "[sandbox_symlink]" in low:
+        return VIOLATION_SYMLINK, f"[{VIOLATION_SYMLINK}] sandbox policy blocked symlink escape in output artifacts (rc={returncode})"
     if returncode == 153 or "file too large" in low or "file size limit exceeded" in low:
         return VIOLATION_FSIZE, f"[{VIOLATION_FSIZE}] sandbox quota exceeded: file size limit (RLIMIT_FSIZE, rc={returncode})"
     if "no space left on device" in low:
@@ -516,6 +520,7 @@ def build_docker_test_cmd(
     core_env: dict[str, str],
     exec_env: dict[str, str],
     container_name: str | None = None,
+    stage_out_dir: Path | None = None,
 ) -> tuple[list[str], str]:
     """构造单测在 Docker 沙箱内执行的完整命令列表与容器名。
 
@@ -524,7 +529,8 @@ def build_docker_test_cmd(
       - 若测试程序在主仓外（私有隐藏基准），仅最小化只读挂载目标 `test_dir` 及必要公共子目录
         (`src`/`port`/`common`) 至 `/bench_ext/`，严禁向容器暴露同级隐藏目录；
       - 编译与仿真统一写入容量受限的 `--tmpfs /scratch:size=<disk_mb>m`（`OUT_ROOT=/scratch`），
-        再由容器内收尾脚本同步回 `/out/<test_name>`（绑定 `work_out_root`），从内核层封死多文件写盘炸弹；
+        容器 `/out` 仅挂载单次执行独占的空暂存目录 `stage_out_dir`（严禁挂载整个 `build/<core>`），
+        再由宿主机收割器拒绝符号链接并核验总落盘字节数后拷回 `work_out_root/<test_name>`；
       - 透传白名单环境变量并将 `LOAD_DATA`/`DUMP_MEM` 路径自动重写为容器内路径。
     """
     cfg.validate()
@@ -535,6 +541,8 @@ def build_docker_test_cmd(
     test_res = test_dir.resolve()
     out_res = work_out_root.resolve()
     out_res.mkdir(parents=True, exist_ok=True)
+    mount_out_res = stage_out_dir.resolve() if stage_out_dir is not None else out_res
+    mount_out_res.mkdir(parents=True, exist_ok=True)
 
     run_script_res = run_script.resolve()
     if not _is_relative_to(run_script_res, repo_res):
@@ -543,7 +551,7 @@ def build_docker_test_cmd(
 
     mounts: list[str] = [
         _container_mount_arg(repo_res, "/workspace", readonly=True, docker_bin=eff_docker_bin),
-        _container_mount_arg(out_res, "/out", readonly=False, docker_bin=eff_docker_bin),
+        _container_mount_arg(mount_out_res, "/out", readonly=False, docker_bin=eff_docker_bin),
     ]
     container_env: dict[str, str] = {
         "OUT_ROOT": "/scratch",
@@ -641,8 +649,8 @@ def build_docker_test_cmd(
                 cp = f"/workspace/{_rel_posix(hp, repo_res)}"
             elif ext_test_mounted and _is_relative_to(hp, test_res):
                 cp = f"{container_test_dir}/{_rel_posix(hp, test_res)}"
-            elif _is_relative_to(hp, out_res):
-                cp = f"/out/{_rel_posix(hp, out_res)}"
+            elif stage_out_dir is None and _is_relative_to(hp, mount_out_res):
+                cp = f"/out/{_rel_posix(hp, mount_out_res)}"
             else:
                 cp = f"/inputs/in_{extra_input_idx}_{hp.name}"
                 extra_input_idx += 1
@@ -685,6 +693,7 @@ def build_docker_test_cmd(
         "run",
         "--name",
         cname,
+        "--label=riscv_eval.managed=1",
         "--network=none",
         "--read-only",
         "--cap-drop=ALL",
@@ -699,6 +708,9 @@ def build_docker_test_cmd(
         "-w",
         "/workspace",
     ]
+    q_job_id = str(exec_env.get("RISCV_EVAL_QUEUE_JOB_ID") or os.environ.get("RISCV_EVAL_QUEUE_JOB_ID") or "").strip()
+    if q_job_id and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", q_job_id):
+        cmd.append(f"--label=riscv_eval.job_id={q_job_id}")
     if hasattr(os, "getuid") and hasattr(os, "getgid") and not _is_windows_docker_cli(eff_docker_bin):
         cmd.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
 
@@ -707,7 +719,7 @@ def build_docker_test_cmd(
     for ek, ev in sorted(container_env.items()):
         cmd.extend(["-e", f"{ek}={ev}"])
 
-    # 容器内入口脚本：在受限 /scratch 中执行构建+仿真；若未触发 SIGXFSZ (153) 则将产物回传至 /out/<test_name>
+    # 容器内入口脚本：在受限 /scratch 中执行构建+仿真；拦截任何符号链接逃逸后仅复制普通文件至隔离暂存 /out/<test_name>
     q_script = shlex.quote(container_run_script)
     q_tdir = shlex.quote(container_test_dir)
     q_cycles = shlex.quote(str(int(scaled_cycles)))
@@ -718,7 +730,10 @@ def build_docker_test_cmd(
         f"bash {q_script} {q_tdir} {q_cycles}; "
         f"rc=$?; "
         f'if [ "$rc" -ne 153 ] && [ -d /scratch/{q_src_name} ]; then '
-        f"  mkdir -p /out/{q_dst_name} && cp -a /scratch/{q_src_name}/. /out/{q_dst_name}/ 2>/dev/null || true; "
+        f"  if find /scratch/{q_src_name} -type l | grep -q .; then "
+        f'    echo "[SANDBOX_SYMLINK] blocked symlink in /scratch/{test_res.name}" >&2; exit 154; '
+        f"  fi; "
+        f"  mkdir -p /out/{q_dst_name} && cp -r --no-preserve=mode,ownership /scratch/{q_src_name}/. /out/{q_dst_name}/ 2>/dev/null || true; "
         f"fi; "
         f'exit "$rc"'
     )
@@ -827,6 +842,71 @@ def execute_docker_command(
     )
 
 
+def _harvest_sandbox_outputs(
+    stage_dir: Path,
+    work_out_root: Path,
+    test_name: str,
+    max_bytes: int,
+) -> tuple[str | None, str | None]:
+    """宿主机侧安全收割单测容器产物：拒绝一切符号链接、非常规文件、越界写入及超磁盘配额产物。"""
+    if not stage_dir.exists():
+        return None, None
+    if os.path.islink(stage_dir):
+        return VIOLATION_SYMLINK, f"[{VIOLATION_SYMLINK}] sandbox staging root replaced by symlink"
+
+    total_bytes = 0
+    files_to_copy: list[tuple[Path, Path]] = []
+    expected_sub = stage_dir / test_name
+
+    for cur_root, dirnames, filenames in os.walk(stage_dir, topdown=True, followlinks=False):
+        cur_path = Path(cur_root)
+        # 检查所有子目录项：拦截目录级符号链接与非 /out/<test_name> 越界创建
+        for dname in list(dirnames):
+            dp = cur_path / dname
+            if os.path.islink(dp):
+                return VIOLATION_SYMLINK, f"[{VIOLATION_SYMLINK}] sandbox blocked directory symlink in /out: {dname}"
+            if cur_path == stage_dir and dname != test_name:
+                return (
+                    VIOLATION_ROFS,
+                    f"[{VIOLATION_ROFS}] sandbox blocked unauthorized directory write outside /out/{test_name}: {dname}",
+                )
+
+        for fname in filenames:
+            fp = cur_path / fname
+            if os.path.islink(fp):
+                return VIOLATION_SYMLINK, f"[{VIOLATION_SYMLINK}] sandbox blocked file symlink escape in /out: {fname}"
+            try:
+                lst = os.lstat(fp)
+            except OSError as exc:
+                return VIOLATION_ROFS, f"[{VIOLATION_ROFS}] cannot stat sandbox output '{fname}': {exc}"
+            if not stat.S_ISREG(lst.st_mode):
+                return (
+                    VIOLATION_SYMLINK,
+                    f"[{VIOLATION_SYMLINK}] sandbox blocked non-regular special file in /out: {fname}",
+                )
+            if cur_path == stage_dir or not _is_relative_to(fp, expected_sub):
+                return (
+                    VIOLATION_ROFS,
+                    f"[{VIOLATION_ROFS}] sandbox blocked unauthorized file write outside /out/{test_name}: {fname}",
+                )
+            total_bytes += lst.st_size
+            if total_bytes > max_bytes:
+                return (
+                    VIOLATION_DISK,
+                    f"[{VIOLATION_DISK}] sandbox quota exceeded: writable /out artifacts ({total_bytes} B) > disk quota ({max_bytes} B)",
+                )
+            rel = fp.relative_to(expected_sub)
+            files_to_copy.append((fp, work_out_root.resolve() / test_name / rel))
+
+    for src_fp, dst_fp in files_to_copy:
+        dst_fp.parent.mkdir(parents=True, exist_ok=True)
+        if os.path.islink(dst_fp):
+            dst_fp.unlink()
+        shutil.copyfile(src_fp, dst_fp)
+
+    return None, None
+
+
 def run_test_in_docker_sandbox(
     *,
     cfg: SandboxConfig,
@@ -841,20 +921,40 @@ def run_test_in_docker_sandbox(
     exec_env: dict[str, str],
     timeout_s: float,
 ) -> SandboxExecResult:
-    """高层入口：在 Docker 断网限额沙箱中执行单个 RISC-V 评测用例。"""
-    cmd, cname = build_docker_test_cmd(
-        cfg=cfg,
-        repo_root=repo_root,
-        run_script=run_script,
-        test_dir=test_dir,
-        test_name=test_name,
-        scaled_cycles=scaled_cycles,
-        work_out_root=work_out_root,
-        core_name=core_name,
-        core_env=core_env,
-        exec_env=exec_env,
-    )
-    return execute_docker_command(cmd, cname, cmd[0], timeout_s)
+    """高层入口：在 Docker 断网限额沙箱中执行单个 RISC-V 评测用例（单测独占 /out 暂存与防符号链接收割）。"""
+    eff_docker_bin = resolve_effective_docker_bin(cfg.docker_bin)
+    tmp_parent = sandbox_temp_base_dir(eff_docker_bin, repo_root)
+    max_out_bytes = cfg.disk_mb * 1024 * 1024
+
+    with tempfile.TemporaryDirectory(prefix=f".sbx_out_{test_name}_", dir=tmp_parent) as stage_td:
+        stage_dir = Path(stage_td).resolve()
+        cmd, cname = build_docker_test_cmd(
+            cfg=cfg,
+            repo_root=repo_root,
+            run_script=run_script,
+            test_dir=test_dir,
+            test_name=test_name,
+            scaled_cycles=scaled_cycles,
+            work_out_root=work_out_root,
+            core_name=core_name,
+            core_env=core_env,
+            exec_env=exec_env,
+            stage_out_dir=stage_dir,
+        )
+        res = execute_docker_command(cmd, cname, cmd[0], timeout_s)
+        if not res.timed_out:
+            h_kind, h_reason = _harvest_sandbox_outputs(
+                stage_dir=stage_dir,
+                work_out_root=work_out_root,
+                test_name=test_name,
+                max_bytes=max_out_bytes,
+            )
+            if h_kind is not None:
+                res.violation_kind = h_kind
+                res.violation_reason = h_reason
+                if res.returncode == 0:
+                    res.returncode = 154 if h_kind == VIOLATION_SYMLINK else 1
+        return res
 
 
 def build_sim_in_sandbox(
@@ -917,6 +1017,7 @@ def build_sim_in_sandbox(
         "run",
         "--name",
         cname,
+        "--label=riscv_eval.managed=1",
         "--network=none",
         "--read-only",
         "--cap-drop=ALL",
@@ -930,6 +1031,9 @@ def build_sim_in_sandbox(
         "-w",
         "/workspace",
     ]
+    q_build_jid = str(os.environ.get("RISCV_EVAL_QUEUE_JOB_ID") or "").strip()
+    if q_build_jid and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", q_build_jid):
+        cmd.append(f"--label=riscv_eval.job_id={q_build_jid}")
     if hasattr(os, "getuid") and hasattr(os, "getgid") and not _is_windows_docker_cli(eff_docker_bin):
         cmd.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
     if use_platform_builder:

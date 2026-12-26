@@ -52,10 +52,12 @@ jobs:
           python3 platform/history.py list --history history/leaderboard_history.jsonl --last 10 --markdown
 
       - name: Build zero-CDN static leaderboard site
+        env:
+          SNAPSHOT_INPUT: ${{ inputs.snapshot || 'latest' }}
         run: |
           python3 scripts/build_pages_site.py \
             --history history/leaderboard_history.jsonl \
-            --snapshot "${{ inputs.snapshot || 'latest' }}" \
+            --snapshot "$SNAPSHOT_INPUT" \
             --out-dir build/pages_site
 
       - name: Setup GitHub Pages

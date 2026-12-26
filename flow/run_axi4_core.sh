@@ -39,9 +39,10 @@ if ! [[ "$LOG_FILE" =~ ^[A-Za-z0-9_.-]+$ ]] || [[ "$LOG_FILE" == *".."* ]]; then
 fi
 
 CC="${CC:-riscv64-unknown-elf-gcc}"
-CORE_SW="$REPO/cores/$CORE_NAME/sw"
+# 安全收口：强制固定使用平台受保护公共裸机运行时 cores/common/sw，严禁读取参赛核目录内自定义软件代码
+CORE_SW="$REPO/cores/common/sw"
 if [ ! -d "$CORE_SW" ]; then
-  echo "[ERROR] 未找到处理器核裸机运行时目录: $CORE_SW" >&2
+  echo "[ERROR] 未找到平台受保护公共裸机运行时目录: $CORE_SW" >&2
   exit 1
 fi
 

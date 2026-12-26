@@ -830,6 +830,44 @@ class TestHistoryPayloadAndCLI(unittest.TestCase):
             self.assertNotIn("SECRET_GOLDEN_DEADBEEF", idx_text)
             self.assertIn("v2-cand", idx_text)
 
+    def test_concurrent_record_snapshot_preserves_all_entries_and_hash_chain(self) -> None:
+        import concurrent.futures
+
+        with tempfile.TemporaryDirectory(prefix="history_conc_ut_") as tmp:
+            tdir = Path(tmp)
+            hist = tdir / "leaderboard_history.jsonl"
+            inputs: list[tuple[Path, str, str]] = []
+            for idx in range(6):
+                cp = tdir / f"cmp_{idx}.json"
+                cp.write_text(
+                    json.dumps(_make_compare_json(pico_cm_cycles=2000 + idx * 100, include_hidden=False)),
+                    encoding="utf-8",
+                )
+                inputs.append((cp, f"2026-12-26T10:0{idx}:00Z", f"conc-v{idx}"))
+
+            def _writer(item: tuple[Path, str, str]) -> str:
+                inp, ts, lbl = item
+                rec, appended = history.record_snapshot(
+                    inp,
+                    hist,
+                    recorded_at=ts,
+                    commit_override=COMMIT_A,
+                    label=lbl,
+                    require_jsonschema=True,
+                )
+                self.assertTrue(appended)
+                return str(rec["snapshot_id"])
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                sids = list(pool.map(_writer, inputs))
+
+            self.assertEqual(len(set(sids)), 6)
+            records = history.load_history(hist)
+            self.assertEqual(len(records), 6, "Concurrent record_snapshot lost entries!")
+            # 并行线程完成顺序不定，不校验 strict 时间戳升序，重点核验哈希链、自校验摘要与唯一 ID 100% 完好
+            ok, checks = history.verify_history(hist, strict=False)
+            self.assertTrue(ok, f"Concurrent ledger hash chain broken: {checks}")
+
 
 if __name__ == "__main__":
     unittest.main()

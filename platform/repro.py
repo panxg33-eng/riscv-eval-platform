@@ -58,6 +58,7 @@ REPO_ROOT = PLATFORM_DIR.parent
 if str(PLATFORM_DIR) not in sys.path:
     sys.path.insert(0, str(PLATFORM_DIR))
 
+from provenance import safe_extract_snapshot  # noqa: E402
 from report import discover_default_input  # noqa: E402
 from sandbox import (  # noqa: E402
     DEFAULT_SANDBOX_IMAGE,
@@ -887,6 +888,8 @@ def create_repro_bundle(
         )
         if not has_csr_instret and "-DBENCH_NO_CSR" not in extra_list:
             extra_list.append("-DBENCH_NO_CSR")
+        elif has_csr_instret and core_cfg.instret_source == "minstret" and "-DBENCH_CSR_MINSTRET" not in extra_list:
+            extra_list.append("-DBENCH_CSR_MINSTRET")
         if extra_list:
             env["EXTRA_CFLAGS"] = " ".join(extra_list)
         defines = test_doc.get("build", {}).get("defines", {})
@@ -1171,11 +1174,12 @@ def replay_bundle(bundle_path: Path, rebuild: bool, enable_wave: bool) -> int:
         bundle_path.name.endswith(".tar.gz") or bundle_path.name.endswith(".tgz")
     ):
         tmp_extract = Path(tempfile.mkdtemp(prefix="repro_replay_"))
-        with tarfile.open(bundle_path, "r:gz") as tf:
-            if "filter" in inspect.signature(tf.extractall).parameters:
-                tf.extractall(tmp_extract, filter="data")
-            else:
-                tf.extractall(tmp_extract)
+        try:
+            safe_extract_snapshot(bundle_path, tmp_extract)
+        except Exception as exc:  # noqa: BLE001
+            shutil.rmtree(tmp_extract, ignore_errors=True)
+            print(f"[ERROR] 复现包安全解压校验未通过: {exc}", file=sys.stderr)
+            return 1
         subdirs = [p for p in tmp_extract.iterdir() if p.is_dir()]
         work_dir = subdirs[0] if len(subdirs) == 1 else tmp_extract
     else:
@@ -1185,6 +1189,8 @@ def replay_bundle(bundle_path: Path, rebuild: bool, enable_wave: bool) -> int:
     manifest_path = work_dir / "manifest.json"
     repro_sh = work_dir / "repro.sh"
     if not manifest_path.exists():
+        if tmp_extract:
+            shutil.rmtree(tmp_extract, ignore_errors=True)
         print(f"[ERROR] 无效的复现包目录（缺少 manifest.json）: {work_dir}", file=sys.stderr)
         return 1
 
@@ -1200,6 +1206,8 @@ def replay_bundle(bundle_path: Path, rebuild: bool, enable_wave: bool) -> int:
             shutil.rmtree(tmp_extract, ignore_errors=True)
         return 0
     if not repro_sh.exists():
+        if tmp_extract:
+            shutil.rmtree(tmp_extract, ignore_errors=True)
         print(f"[ERROR] 无效的复现包目录（缺少 repro.sh）: {work_dir}", file=sys.stderr)
         return 1
     print(

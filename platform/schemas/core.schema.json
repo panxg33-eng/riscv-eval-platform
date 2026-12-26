@@ -141,8 +141,19 @@
       "properties": {
         "backend": { "enum": ["verilator", "iverilog", "vcs", "qemu"] },
         "run_script": { "type": "string", "minLength": 1, "description": "相对仓库根目录的构建+仿真脚本路径（统一 AXI4 参评核使用平台受控的 flow/run_axi4_core.sh）" },
-        "log_file": { "type": "string", "minLength": 1, "description": "run/ 子目录下输出的串口日志文件名" },
-        "timeout_regex": { "type": "string", "minLength": 1, "description": "用于从 sim_stdout.txt 识别周期上限超时的正则" },
+        "log_file": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9_.-]+$",
+          "description": "run/ 子目录下输出的串口日志文件名（严禁包含路径分隔符）"
+        },
+        "timeout_regex": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "用于从 sim_stdout.txt 识别周期上限超时的正则"
+        },
         "bus_topology": {
           "enum": ["single", "dual"],
           "description": "可选：平台统一 AXI4 驱动拓扑（single=单口 m_axi_*，dual=哈佛双口 i_axi_* + d_axi_*，由 cores/common/build_axi4_sim.sh 使用）"

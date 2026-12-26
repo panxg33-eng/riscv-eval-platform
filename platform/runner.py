@@ -651,6 +651,9 @@ def verify_host_timer_integrity(
     micro_cnt: dict[str, Any],
     cycles_source: str = "mmio_timer",
     tolerance: int = 2,
+    *,
+    suite: str = "custom",
+    require_host_telemetry: bool = False,
 ) -> str | None:
     """核验被测程序串口上报的周期数与主机 C++ 底座真实仿真拍数/MMIO 采样时间戳是否一致。
 
@@ -662,6 +665,8 @@ def verify_host_timer_integrity(
         return f"[ANTI_CHEAT] 上报周期数非法 (cycles={reported_cycles} <= 0)"
 
     exec_cycles = micro_cnt.get("executed_cycles")
+    if require_host_telemetry and exec_cycles is None:
+        return "[ANTI_CHEAT] 缺失主机仿真底座真实总拍数遥测 (Executed cycles)"
     if exec_cycles is not None and reported_cycles > exec_cycles:
         return (
             f"[ANTI_CHEAT] 上报周期数 ({reported_cycles}) 超出主机真实仿真总拍数 ({exec_cycles})"
@@ -674,6 +679,8 @@ def verify_host_timer_integrity(
     t_span = micro_cnt.get("host_timer_span")
     t_samples = micro_cnt.get("host_timer_samples")
     if t_reads is None:
+        if require_host_telemetry:
+            return "[ANTI_CHEAT] 缺失主机仿真底座 MMIO 计时器遥测输出 (Host timer reads)"
         return None
 
     if t_reads < 2:
@@ -687,6 +694,30 @@ def verify_host_timer_integrity(
             f"[ANTI_CHEAT] 上报周期数 ({reported_cycles}) 超出主机计时器首末采样跨度 ({t_span})"
         )
 
+    # 性能基准赛道 (CoreMark / Embench-IoT / riscv_benchmarks) 强制绑定首末总跨度与真实总执行拍数下界，
+    # 彻底封死顶层 RTL 插入早期虚读对 (samples[1]-samples[0]) 或吞掉末次读取刷万倍虚假性能分的攻击
+    if suite in PERF_SUITES:
+        if t_reads > 8:
+            return (
+                f"[ANTI_CHEAT] 性能基准预期仅首尾读取 TIMER_MTIME，但主机观测到异常高频读取 ({t_reads} 次 > 8)"
+            )
+        if t_span is not None:
+            span32 = t_span & 0xFFFFFFFF
+            if abs(reported_cycles - t_span) > tolerance and abs(reported_cycles - span32) > tolerance:
+                return (
+                    f"[ANTI_CHEAT] 性能基准上报周期 ({reported_cycles}) 与主机计时器首末总跨度 ({t_span}) 不一致"
+                    "（疑似注入中间虚读截断计时窗口）"
+                )
+        if (
+            exec_cycles is not None
+            and (exec_cycles - reported_cycles) > 200000
+            and reported_cycles * 10 < exec_cycles
+        ):
+            return (
+                f"[ANTI_CHEAT] 性能基准上报周期 ({reported_cycles}) 占主机真实执行总拍数 ({exec_cycles}) 比例异常偏低"
+                "（疑似顶层拦截末次 TIMER_MTIME 读取或将核心计算移出计时窗口）"
+            )
+
     if t_samples and len(t_samples) >= 2:
         matched = False
         n = len(t_samples)
@@ -699,6 +730,10 @@ def verify_host_timer_integrity(
                     break
             if matched:
                 break
+        if not matched and t_span is not None and t_reads > len(t_samples):
+            span32 = t_span & 0xFFFFFFFF
+            if abs(reported_cycles - t_span) <= tolerance or abs(reported_cycles - span32) <= tolerance:
+                matched = True
         if not matched:
             return (
                 f"[ANTI_CHEAT] 串口上报周期 ({reported_cycles}) 与主机底座记录的任意两次 MMIO 计时采样差值"
@@ -749,6 +784,9 @@ def load_core_config(
     isa_track = isa_doc.get("track") or isa_profile
     standard_isa_class = derive_standard_isa_class(xlen, exts)
     sim = doc["sim"]
+    log_file_val = str(sim["log_file"])
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", log_file_val) or ".." in log_file_val:
+        raise ValueError(f"core.yaml sim.log_file 包含非法路径字符 ({yaml_path}): {log_file_val!r}")
     run_script = (REPO_ROOT / sim["run_script"]).resolve()
     if not run_script.is_file():
         raise FileNotFoundError(f"core.yaml 声明的仿真脚本不存在: {run_script}")
@@ -932,7 +970,7 @@ def discover_yamls(bench_root: Path) -> list[Path]:
 
 
 def parse_size_file(size_path: Path) -> tuple[int | None, int | None, int | None]:
-    if not size_path.is_file():
+    if size_path.is_symlink() or not size_path.is_file():
         return None, None, None
     lines = [ln.strip() for ln in size_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
     if len(lines) < 2:
@@ -1004,6 +1042,8 @@ def evaluate_memory_check(
     mode = chk["mode"]
     base_addr = int(chk.get("dump_addr", 0))
     expected_dump_len = int(chk.get("dump_length", 0))
+    if dump_path.is_symlink():
+        return ST_FAIL_SIM, f"blocked symlink memory dump: {dump_path.name}"
     if not dump_path.is_file():
         return ST_FAIL_SIM, f"missing memory dump: {dump_path.name}"
     got_bytes = dump_path.read_bytes()
@@ -1062,6 +1102,8 @@ def parse_log_metrics(
     score = None
     flags = re.M
     text = ""
+    if log_path.is_symlink():
+        return ST_FAIL_SIM, "blocked symlink UART log", None, None, None
     if log_path.is_file():
         text = log_path.read_text(encoding="utf-8", errors="replace")
         metrics = doc.get("metrics", {})
@@ -1217,6 +1259,8 @@ def run_one(
             )
             if not has_csr_instret:
                 extra_list.append("-DBENCH_NO_CSR")
+            elif core_cfg.instret_source == "minstret" and "-DBENCH_CSR_MINSTRET" not in extra_list:
+                extra_list.append("-DBENCH_CSR_MINSTRET")
             if extra_list:
                 env["EXTRA_CFLAGS"] = " ".join(extra_list)
             defines = doc["build"].get("defines", {})
@@ -1337,7 +1381,7 @@ def run_one(
             if proc_rc != 0:
                 wall = round(time.monotonic() - t0, 2)
                 text_b, data_b, bss_b = parse_size_file(size_path)
-                if sim_stdout_path.is_file():
+                if not sim_stdout_path.is_symlink() and sim_stdout_path.is_file():
                     sim_out = sim_stdout_path.read_text(encoding="utf-8", errors="replace")
                     m_to = core_cfg.timeout_re.search(sim_out)
                     if m_to:
@@ -1367,6 +1411,8 @@ def run_one(
         text_b, data_b, bss_b = parse_size_file(size_path)
 
         # 3) 检查仿真周期上限超时（sim_stdout.txt 匹配 core.yaml 声明的 timeout_regex）并提取总线/微架构计数器
+        if sim_stdout_path.is_symlink() or elf_path.is_symlink():
+            return _make_res(ST_FAIL_SIM, "blocked symlink artifact in simulation output", wall_s=wall)
         sim_out = ""
         if sim_stdout_path.is_file():
             sim_out = sim_stdout_path.read_text(encoding="utf-8", errors="replace")
@@ -1402,8 +1448,15 @@ def run_one(
             doc, log_path, test_dir=test_dir, dump_path=dump_path, write_actual_sig=(not no_run and not is_hidden)
         )
         if status == ST_PASS and cycles is not None:
+            must_have_telemetry = (not no_run) and (
+                core_cfg.run_script.name in ("run_axi4_core.sh", "run_picorv32.sh")
+            )
             timer_err = verify_host_timer_integrity(
-                cycles, host_telemetry, cycles_source=core_cfg.cycles_source
+                cycles,
+                host_telemetry,
+                cycles_source=core_cfg.cycles_source,
+                suite=suite,
+                require_host_telemetry=must_have_telemetry,
             )
             if timer_err:
                 status = ST_FAIL_SIM

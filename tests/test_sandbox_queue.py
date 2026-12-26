@@ -1039,6 +1039,186 @@ class TestSandboxSecurityHardening(unittest.TestCase):
             self.assertIn("--core", captured_build_cmd[0])
             self.assertIn("decl_core", captured_build_cmd[0])
 
+    def test_sandbox_isolated_out_mount_blocks_symlink_quota_bypass_and_probe_tamper(self) -> None:
+        import shutil
+        import report  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory(prefix="sb_iso_out_") as td:
+            root = Path(td).resolve()
+            sim_file = root / "Vpicorv32_soc"
+            sim_file.write_bytes(b"\x7fELF")
+            work_out = root / "build_core"
+            work_out.mkdir()
+            # 预先放置已完成的 isa_probe.json 与宿主机外部机密文件
+            probe_json = work_out / "isa_probe.json"
+            probe_json.write_text('{"status": "FAIL_MISMATCH"}\n', encoding="utf-8")
+            host_secret = root / "host_secret.txt"
+            host_secret.write_text("PRIVATE_HIDDEN_BENCH_CANARY_9912\n", encoding="utf-8")
+            hex_inp_bin = work_out / "m_edge" / "run" / ".input_0.bin"
+            hex_inp_bin.parent.mkdir(parents=True, exist_ok=True)
+            hex_inp_bin.write_bytes(b"\x01\x02\x03\x04")
+
+            sb_cfg = sb.SandboxConfig(mode="docker", image="riscv-eval-sandbox:test", disk_mb=4)
+            test_dir = REPO_ROOT / "bench" / "custom" / "m_edge"
+
+            # A) 验证 /out 挂载指向独立空暂存目录（绝不暴露 work_out），且 work_out 内输入文件改为 :ro 只读挂载
+            seen_out_mounts: list[Path] = []
+
+            def fake_symlink_escape(cmd: list[str], cname: str, docker_bin: str, timeout_s: float) -> sb.SandboxExecResult:
+                mount_vals = [cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i] == "-v"]
+                self.assertTrue(any(":/inputs/in_0_.input_0.bin:ro" in m for m in mount_vals))
+                out_m = next(m for m in mount_vals if m.endswith(":/out:rw"))
+                stage_p = Path(out_m[:-len(":/out:rw")]).resolve()
+                seen_out_mounts.append(stage_p)
+                self.assertNotEqual(stage_p, work_out)
+                self.assertFalse((stage_p / "isa_probe.json").exists())
+                run_d = stage_p / "m_edge" / "run"
+                run_d.mkdir(parents=True, exist_ok=True)
+                os.symlink(host_secret, run_d / "picorv32_sim.log")
+                return sb.SandboxExecResult(returncode=0, stdout="", stderr="", container_name=cname)
+
+            with mock.patch("sandbox.resolve_effective_docker_bin", return_value="docker"), \
+                 mock.patch("sandbox.execute_docker_command", side_effect=fake_symlink_escape):
+                res_sym = sb.run_test_in_docker_sandbox(
+                    cfg=sb_cfg,
+                    repo_root=REPO_ROOT,
+                    run_script=REPO_ROOT / "flow" / "run_picorv32.sh",
+                    test_dir=test_dir,
+                    test_name="m_edge",
+                    scaled_cycles=100000,
+                    work_out_root=work_out,
+                    core_name="picorv32",
+                    core_env={},
+                    exec_env={"PICORV32_SIM": str(sim_file), "LOAD_DATA": f"{hex_inp_bin}@0x00140000"},
+                    timeout_s=30.0,
+                )
+            self.assertEqual(res_sym.violation_kind, sb.VIOLATION_SYMLINK)
+            self.assertNotEqual(res_sym.returncode, 0)
+            self.assertFalse((work_out / "m_edge" / "run" / "picorv32_sim.log").exists())
+
+            # B) 模拟容器企图在 /out 根目录篡改 isa_probe.json 或跨测试写文件
+            def fake_unauth_write(cmd: list[str], cname: str, docker_bin: str, timeout_s: float) -> sb.SandboxExecResult:
+                out_m = next(cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i] == "-v" and cmd[i + 1].endswith(":/out:rw"))
+                stage_p = Path(out_m[:-len(":/out:rw")]).resolve()
+                (stage_p / "isa_probe.json").write_text('{"status": "VERIFIED"}\n', encoding="utf-8")
+                return sb.SandboxExecResult(returncode=0, stdout="", stderr="", container_name=cname)
+
+            with mock.patch("sandbox.resolve_effective_docker_bin", return_value="docker"), \
+                 mock.patch("sandbox.execute_docker_command", side_effect=fake_unauth_write):
+                res_ro = sb.run_test_in_docker_sandbox(
+                    cfg=sb_cfg,
+                    repo_root=REPO_ROOT,
+                    run_script=REPO_ROOT / "flow" / "run_picorv32.sh",
+                    test_dir=test_dir,
+                    test_name="m_edge",
+                    scaled_cycles=100000,
+                    work_out_root=work_out,
+                    core_name="picorv32",
+                    core_env={},
+                    exec_env={"PICORV32_SIM": str(sim_file)},
+                    timeout_s=30.0,
+                )
+            self.assertEqual(res_ro.violation_kind, sb.VIOLATION_ROFS)
+            self.assertIn("FAIL_MISMATCH", probe_json.read_text(encoding="utf-8"))
+
+            # C) 模拟容器绕过 /scratch 直接向 /out/<test> 喷洒多文件超出 disk_mb (4 MB)
+            def fake_disk_bypass(cmd: list[str], cname: str, docker_bin: str, timeout_s: float) -> sb.SandboxExecResult:
+                out_m = next(cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i] == "-v" and cmd[i + 1].endswith(":/out:rw"))
+                stage_p = Path(out_m[:-len(":/out:rw")]).resolve()
+                run_d = stage_p / "m_edge" / "run"
+                run_d.mkdir(parents=True, exist_ok=True)
+                for idx in range(5):
+                    (run_d / f"spray_{idx}.bin").write_bytes(b"X" * (1024 * 1024))
+                return sb.SandboxExecResult(returncode=0, stdout="", stderr="", container_name=cname)
+
+            with mock.patch("sandbox.resolve_effective_docker_bin", return_value="docker"), \
+                 mock.patch("sandbox.execute_docker_command", side_effect=fake_disk_bypass):
+                res_disk = sb.run_test_in_docker_sandbox(
+                    cfg=sb_cfg,
+                    repo_root=REPO_ROOT,
+                    run_script=REPO_ROOT / "flow" / "run_picorv32.sh",
+                    test_dir=test_dir,
+                    test_name="m_edge",
+                    scaled_cycles=100000,
+                    work_out_root=work_out,
+                    core_name="picorv32",
+                    core_env={},
+                    exec_env={"PICORV32_SIM": str(sim_file)},
+                    timeout_s=30.0,
+                )
+            self.assertEqual(res_disk.violation_kind, sb.VIOLATION_DISK)
+            self.assertFalse((work_out / "m_edge" / "run" / "spray_0.bin").exists())
+
+            # D) 读取端纵深防御：即使本地目录出现符号链接日志，runner.parse_log_metrics 与 report.read_log_excerpt 均拒绝跟随
+            sym_log = root / "evil_uart_symlink.log"
+            os.symlink(host_secret, sym_log)
+            st_l, rsn_l, _, _, _ = runner.parse_log_metrics(
+                {"check": {"mode": "uart_regex", "pass_regex": "CANARY"}}, sym_log
+            )
+            self.assertEqual(st_l, runner.ST_FAIL_SIM)
+            self.assertIn("symlink", rsn_l)
+
+            fake_build_log = root / "build" / "_ut_sym_guard_core" / "t1" / "run" / "sim.log"
+            fake_build_log.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(host_secret, fake_build_log)
+            with mock.patch.object(report, "REPO_ROOT", root):
+                excerpt = report.read_log_excerpt("_ut_sym_guard_core", "t1", "sim.log")
+            self.assertIsNone(excerpt)
+
+    def test_queue_timeout_kills_grandchild_process_group_and_labels_docker(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="qw_pgid_") as td:
+            root = Path(td).resolve()
+            sim_file = root / "Vpicorv32_soc"
+            sim_file.write_bytes(b"\x7fELF")
+
+            # 1) 验证队列任务 ID 自动注入 Docker 容器管理与归属标签
+            cmd, _ = sb.build_docker_test_cmd(
+                cfg=sb.SandboxConfig(mode="docker", image="riscv-eval-sandbox:test"),
+                repo_root=REPO_ROOT,
+                run_script=REPO_ROOT / "flow" / "run_picorv32.sh",
+                test_dir=REPO_ROOT / "bench" / "custom" / "m_edge",
+                test_name="m_edge",
+                scaled_cycles=100000,
+                work_out_root=root / "out",
+                core_name="picorv32",
+                core_env={},
+                exec_env={
+                    "PICORV32_SIM": str(sim_file),
+                    "RISCV_EVAL_QUEUE_JOB_ID": "job-20261226-abc123",
+                },
+            )
+            self.assertIn("--label=riscv_eval.managed=1", cmd)
+            self.assertIn("--label=riscv_eval.job_id=job-20261226-abc123", cmd)
+
+            # 2) 验证 QueueWorker 任务超时级联终止派生孙进程，且 _pid_is_alive 准确识别已退出进程
+            store = qw.QueueStore(root / "state")
+            store.configure_pool("rtl_sim", 1)
+            grandchild_pid_file = root / "grandchild.pid"
+            spawn_tree_py = (
+                "import pathlib, subprocess, sys, time\n"
+                "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                "pathlib.Path(sys.argv[1]).write_text(str(gc.pid), encoding='utf-8')\n"
+                "time.sleep(30)\n"
+            )
+            job = store.submit_job(
+                command=[sys.executable, "-c", spawn_tree_py, str(grandchild_pid_file)],
+                resources={"rtl_sim": 1},
+                timeout_s=0.4,
+            )
+            worker = qw.QueueWorker(store, max_workers=1, poll_interval_s=0.03)
+            worker.run(once=True, quiet=True)
+
+            done_job = store.get_job(job.job_id)
+            assert done_job is not None
+            self.assertEqual(done_job.status, qw.JOB_TIMEOUT)
+            self.assertTrue(grandchild_pid_file.is_file())
+            gc_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
+            # 给内核短暂收割窗口后核验孙进程已被彻底级联终止
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and qw._pid_is_alive(gc_pid):
+                time.sleep(0.05)
+            self.assertFalse(qw._pid_is_alive(gc_pid), f"Grandchild process {gc_pid} leaked after job timeout!")
+
 
 if __name__ == "__main__":
     unittest.main()
