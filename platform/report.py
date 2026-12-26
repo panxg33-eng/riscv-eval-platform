@@ -286,9 +286,12 @@ def read_log_excerpt(
         candidates.append(REPO_ROOT / "build" / test_name / "run" / log_file)
     for fallback_name in ("picorv32_sim.log", "ibex_simple_system.log", "neorv32_sim.log", "vexriscv_sim.log", "sim.log"):
         candidates.append(REPO_ROOT / "build" / core_name / test_name / "run" / fallback_name)
+    build_root_res = (REPO_ROOT / "build").resolve()
     for p in candidates:
-        if p.exists() and p.is_file():
+        if not p.is_symlink() and p.exists() and p.is_file():
             try:
+                if not p.resolve().is_relative_to(build_root_res):
+                    continue
                 lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
                 tail = lines[-max_lines:]
                 return {

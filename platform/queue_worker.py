@@ -36,6 +36,8 @@ import datetime
 import json
 import os
 import shlex
+import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -308,8 +310,22 @@ def _pid_is_alive(pid: int | None) -> bool:
     if pid is None or pid <= 0:
         return False
     if os.name == "nt":
-        # Windows 上跳过 POSIX kill(0) 误判，保守视为活跃或由显式 --force-recover 处理
-        return True
+        import ctypes  # noqa: PLC0415
+
+        process_query_limited_info = 0x1000
+        still_active = 259
+        error_access_denied = 5
+        k32 = ctypes.windll.kernel32
+        handle = k32.OpenProcess(process_query_limited_info, False, int(pid))
+        if not handle:
+            return int(k32.GetLastError()) == error_access_denied
+        try:
+            exit_code = ctypes.c_ulong(0)
+            if k32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return int(exit_code.value) == still_active
+            return False
+        finally:
+            k32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
@@ -319,6 +335,83 @@ def _pid_is_alive(pid: int | None) -> bool:
         return True
     except OSError:
         return False
+
+
+def _terminate_process_group(proc: subprocess.Popen[str], grace_s: float = 1.5) -> None:
+    """超时或异常时级联终止整个子进程组/进程树，防止仿真子进程残留占满 CPU。"""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=5.0,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return
+
+    pgid: int | None = None
+    try:
+        pgid = os.getpgid(proc.pid)
+    except OSError:
+        pgid = None
+
+    if pgid is not None and pgid > 1:
+        with contextlib.suppress(OSError):
+            os.killpg(pgid, signal.SIGTERM)
+    else:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+
+    deadline = time.monotonic() + max(0.1, grace_s)
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return
+        time.sleep(0.05)
+
+    if pgid is not None and pgid > 1:
+        with contextlib.suppress(OSError):
+            os.killpg(pgid, signal.SIGKILL)
+    else:
+        with contextlib.suppress(OSError):
+            proc.kill()
+
+
+def _cleanup_job_docker_containers(job_id: str) -> None:
+    """当队列任务超时被强杀时，按容器标签兜底清理该任务关联的全部 Docker 容器。"""
+    if not job_id:
+        return
+    docker_bin = shutil.which(os.environ.get("DOCKER_BIN", "docker"))
+    if not docker_bin and os.name == "posix":
+        docker_bin = shutil.which("docker.exe")
+    if not docker_bin:
+        return
+    try:
+        ps_proc = subprocess.run(
+            [docker_bin, "ps", "-aq", "--filter", f"label=riscv_eval.job_id={job_id}"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        cids = [ln.strip() for ln in (ps_proc.stdout or "").splitlines() if ln.strip()]
+        if cids:
+            subprocess.run(
+                [docker_bin, "rm", "-f", *cids],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+    except (subprocess.TimeoutExpired, OSError):
+        pass
 
 
 class QueueStore:
@@ -956,30 +1049,44 @@ class QueueWorker:
         stdout_text = ""
         stderr_text = ""
 
+        popen_kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        proc: subprocess.Popen[str] | None = None
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 job.command,
                 cwd=job.cwd,
                 env=env,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=job.timeout_s,
-                check=False,
+                errors="replace",
+                **popen_kwargs,
             )
+            out_s, err_s = proc.communicate(timeout=job.timeout_s)
             rc = proc.returncode
-            stdout_text = proc.stdout or ""
-            stderr_text = proc.stderr or ""
+            stdout_text = out_s or ""
+            stderr_text = err_s or ""
             if rc == 0:
                 status = JOB_SUCCEEDED
             else:
                 status = JOB_FAILED
                 tail = [ln.strip() for ln in (stderr_text or stdout_text).splitlines() if ln.strip()]
                 err_msg = (tail[-1] if tail else f"exit={rc}")[:240]
-        except subprocess.TimeoutExpired as exc:
+        except subprocess.TimeoutExpired:
             status = JOB_TIMEOUT
             rc = 124
-            stdout_text = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-            stderr_text = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
+            if proc is not None:
+                _terminate_process_group(proc, grace_s=1.5)
+                with contextlib.suppress(Exception):
+                    out_s, err_s = proc.communicate(timeout=2.0)
+                    stdout_text = out_s or ""
+                    stderr_text = err_s or ""
+            _cleanup_job_docker_containers(job.job_id)
             err_msg = f"job timeout > {job.timeout_s:.1f}s"
         except Exception as exc:  # noqa: BLE001
             status = JOB_FAILED

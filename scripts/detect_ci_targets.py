@@ -120,6 +120,8 @@ def detect_ci_targets(
     smoke_reason = "默认执行基线冒烟"
 
     if event == "workflow_dispatch":
+        if manual_core and not re.fullmatch(r"[a-z0-9][a-z0-9_]*", manual_core):
+            raise ValueError(f"非法的手动指定处理器核标识 manual_core={manual_core!r}（仅允许小写字母、数字与下划线）")
         if not manual_core or manual_core == "picorv32":
             need_smoke = True
             smoke_reason = "手动触发未指定其他核（或显式指定 picorv32），执行默认 PicoRV32 基线冒烟"

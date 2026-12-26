@@ -113,7 +113,11 @@ inline bool axi4_is_valid_burst(uint8_t burst, uint8_t len, uint8_t size) {
   if (size > 2u) {
     return false;  // 平台 32 位总线最大支持 4 字节传输（size=0/1/2）
   }
-  if (burst == kAxiBurstFixed || burst == kAxiBurstIncr) {
+  if (burst == kAxiBurstFixed) {
+    // AMBA AXI4 A3.4.1: FIXED 突发长度只能为 1..16 拍（len = 0..15）
+    return len <= 15u;
+  }
+  if (burst == kAxiBurstIncr) {
     return true;
   }
   if (burst == kAxiBurstWrap) {
@@ -121,6 +125,16 @@ inline bool axi4_is_valid_burst(uint8_t burst, uint8_t len, uint8_t size) {
     return (len == 1u || len == 3u || len == 7u || len == 15u);
   }
   return false;  // 2'b11 为保留编码
+}
+
+inline bool axi4_crosses_4kb_boundary(uint32_t start_addr, uint8_t len, uint8_t size, uint8_t burst) {
+  if (burst != kAxiBurstIncr || len == 0u) {
+    return false;
+  }
+  const uint64_t nbytes = 1ULL << (size & 0x7u);
+  const uint64_t aligned_first = static_cast<uint64_t>(start_addr) & ~(nbytes - 1ULL);
+  const uint64_t last_byte = aligned_first + (static_cast<uint64_t>(len) + 1ULL) * nbytes - 1ULL;
+  return (static_cast<uint64_t>(start_addr) >> 12) != (last_byte >> 12);
 }
 
 class Axi4SlavePort {
@@ -339,6 +353,13 @@ class Axi4SlavePort {
         record_error(cycles, oss.str());
         return;
       }
+      if (axi4_crosses_4kb_boundary(in.araddr, in.arlen, in.arsize, in.arburst)) {
+        std::ostringstream oss;
+        oss << "AXI4 A3.4.1 violation: AR INCR burst crosses 4KB boundary (addr=0x"
+            << std::hex << in.araddr << std::dec << " len=" << static_cast<int>(in.arlen) << ")";
+        record_error(cycles, oss.str());
+        return;
+      }
       rd_active_     = true;
       rd_id_         = in.arid & 0xFu;
       rd_start_addr_ = in.araddr;
@@ -384,7 +405,10 @@ class Axi4SlavePort {
     ++write_beats_;
 
     if (is_expected_last || beat.last != 0) {
-      // 整笔突发写数据收齐，进入 B 响应阶段
+      // 整笔突发写数据收齐，进入 B 响应阶段（若提前收到多余 W 拍，清理残余缓冲避免污染下笔事务）
+      if (wr_err_) {
+        w_queue_.clear();
+      }
       wr_resp_pending_ = true;
       out_.awready = 0;
       out_.wready  = 0;
@@ -413,6 +437,7 @@ class Axi4SlavePort {
       wr_resp_pending_ = false;
       wr_err_          = false;
       wr_beats_committed_ = 0;
+      w_queue_.clear();
       out_.awready     = 1;
       out_.wready      = 1;
       return;
@@ -437,6 +462,13 @@ class Axi4SlavePort {
         std::ostringstream oss;
         oss << "Invalid AW burst params: burst=" << static_cast<int>(in.awburst)
             << " len=" << static_cast<int>(in.awlen) << " size=" << static_cast<int>(in.awsize);
+        record_error(cycles, oss.str());
+        return;
+      }
+      if (axi4_crosses_4kb_boundary(in.awaddr, in.awlen, in.awsize, in.awburst)) {
+        std::ostringstream oss;
+        oss << "AXI4 A3.4.1 violation: AW INCR burst crosses 4KB boundary (addr=0x"
+            << std::hex << in.awaddr << std::dec << " len=" << static_cast<int>(in.awlen) << ")";
         record_error(cycles, oss.str());
         return;
       }
@@ -790,6 +822,7 @@ inline int run_axi4_single_port_sim(
 
   if (exit_code == 0 && !bus.halted() && cycles >= cfg.max_cycles) {
     std::cout << "Simulation timeout of " << cfg.max_cycles << " cycles reached\n";
+    exit_code = 124;
   } else if (exit_code == 0) {
     if (!bus.dump_memory(cfg.mem_dumps)) {
       return 4;
@@ -959,6 +992,7 @@ inline int run_axi4_dual_port_sim(
 
   if (exit_code == 0 && !bus.halted() && cycles >= cfg.max_cycles) {
     std::cout << "Simulation timeout of " << cfg.max_cycles << " cycles reached\n";
+    exit_code = 124;
   } else if (exit_code == 0) {
     if (!bus.dump_memory(cfg.mem_dumps)) {
       return 4;

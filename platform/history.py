@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import hashlib
 import json
@@ -37,6 +38,9 @@ import os
 import re
 import subprocess
 import sys
+import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -1526,6 +1530,53 @@ def verify_history(
     return ok, checks
 
 
+_HISTORY_PROCESS_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _history_exclusive_lock(history_path: Path):
+    """获取跨线程 + 跨进程排他文件锁，防止并发调用 record_snapshot 时出现覆盖丢记录竞态。"""
+    history_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = history_path.with_name(f".{history_path.name}.lock")
+    with _HISTORY_PROCESS_LOCK:
+        with lock_path.open("a+b") as lf:
+            if os.name == "nt":
+                import msvcrt  # noqa: PLC0415
+
+                lf.seek(0, os.SEEK_END)
+                if lf.tell() == 0:
+                    lf.write(b"\0")
+                    lf.flush()
+                lf.seek(0)
+                deadline = time.monotonic() + 15.0
+                locked = False
+                while True:
+                    try:
+                        msvcrt.locking(lf.fileno(), msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"获取历史账本文件锁超时: {lock_path}") from None
+                        time.sleep(0.02)
+                try:
+                    yield
+                finally:
+                    if locked:
+                        lf.seek(0)
+                        with contextlib.suppress(OSError):
+                            msvcrt.locking(lf.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl  # noqa: PLC0415
+
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
 def record_snapshot(
     input_path: Path,
     history_path: Path = DEFAULT_HISTORY_PATH,
@@ -1553,74 +1604,75 @@ def record_snapshot(
         直接返回 (该旧快照, False) 不做冗余追加；
       - 采用「保留原字节 + 追加单行规范 JSON + 同目录临时文件 os.replace」保证原子写入且历史字节零变动。
     """
-    existing_records: list[dict[str, Any]] = []
-    existing_bytes = b""
-    if history_path.is_file():
-        ok, checks = verify_history(history_path, strict=False)
-        if not ok:
-            failed = [f"{c['check']}: {c['detail']}" for c in checks if c["status"] == "FAIL"]
-            raise ValueError("历史账本验真未通过，拒绝追加写入:\n  - " + "\n  - ".join(failed))
-        existing_records = load_history(history_path)
-        existing_bytes = history_path.read_bytes()
+    with _history_exclusive_lock(history_path):
+        existing_records: list[dict[str, Any]] = []
+        existing_bytes = b""
+        if history_path.is_file():
+            ok, checks = verify_history(history_path, strict=False)
+            if not ok:
+                failed = [f"{c['check']}: {c['detail']}" for c in checks if c["status"] == "FAIL"]
+                raise ValueError("历史账本验真未通过，拒绝追加写入:\n  - " + "\n  - ".join(failed))
+            existing_records = load_history(history_path)
+            existing_bytes = history_path.read_bytes()
 
-    existing_ids = {str(r["snapshot_id"]) for r in existing_records}
-    prev_sha = existing_records[-1]["record_sha256"] if existing_records else None
+        existing_ids = {str(r["snapshot_id"]) for r in existing_records}
+        prev_sha = existing_records[-1]["record_sha256"] if existing_records else None
 
-    new_rec = build_snapshot_record(
-        input_path=input_path,
-        prev_record_sha256=prev_sha,
-        existing_ids=existing_ids,
-        snapshot_id=snapshot_id,
-        recorded_at=recorded_at,
-        board=board,
-        label=label,
-        note=note,
-        repo_dir=repo_dir,
-        commit_override=commit_override,
-        branch_override=branch_override,
-        tag_override=tag_override,
-        dirty_override=dirty_override,
-        provenance_dir=provenance_dir,
-        env=env,
-        require_jsonschema=require_jsonschema,
-    )
-
-    if skip_if_unchanged and existing_records:
-        new_fp = compute_snapshot_content_fingerprint(new_rec)
-        new_scope = (
-            new_rec["mode"],
-            new_rec["board"],
-            (new_rec.get("suite") or {}).get("name"),
-            tuple(sorted(c["core"] for c in new_rec.get("cores") or [])),
+        new_rec = build_snapshot_record(
+            input_path=input_path,
+            prev_record_sha256=prev_sha,
+            existing_ids=existing_ids,
+            snapshot_id=snapshot_id,
+            recorded_at=recorded_at,
+            board=board,
+            label=label,
+            note=note,
+            repo_dir=repo_dir,
+            commit_override=commit_override,
+            branch_override=branch_override,
+            tag_override=tag_override,
+            dirty_override=dirty_override,
+            provenance_dir=provenance_dir,
+            env=env,
+            require_jsonschema=require_jsonschema,
         )
-        for prev_rec in reversed(existing_records):
-            prev_scope = (
-                prev_rec["mode"],
-                prev_rec["board"],
-                (prev_rec.get("suite") or {}).get("name"),
-                tuple(sorted(c["core"] for c in prev_rec.get("cores") or [])),
+
+        if skip_if_unchanged and existing_records:
+            new_fp = compute_snapshot_content_fingerprint(new_rec)
+            new_scope = (
+                new_rec["mode"],
+                new_rec["board"],
+                (new_rec.get("suite") or {}).get("name"),
+                tuple(sorted(c["core"] for c in new_rec.get("cores") or [])),
             )
-            if prev_scope == new_scope:
-                if compute_snapshot_content_fingerprint(prev_rec) == new_fp:
-                    return prev_rec, False
-                break
+            for prev_rec in reversed(existing_records):
+                prev_scope = (
+                    prev_rec["mode"],
+                    prev_rec["board"],
+                    (prev_rec.get("suite") or {}).get("name"),
+                    tuple(sorted(c["core"] for c in prev_rec.get("cores") or [])),
+                )
+                if prev_scope == new_scope:
+                    if compute_snapshot_content_fingerprint(prev_rec) == new_fp:
+                        return prev_rec, False
+                    break
 
-    line_bytes = (canonical_json_line(new_rec) + "\n").encode("utf-8")
-    history_path.parent.mkdir(parents=True, exist_ok=True)
-    if existing_bytes and not existing_bytes.endswith(b"\n"):
-        existing_bytes += b"\n"
+        line_bytes = (canonical_json_line(new_rec) + "\n").encode("utf-8")
+        history_path.parent.mkdir(parents=True, exist_ok=True)
+        if existing_bytes and not existing_bytes.endswith(b"\n"):
+            existing_bytes += b"\n"
 
-    tmp_path = history_path.with_name(f".{history_path.name}.tmp.{os.getpid()}")
-    try:
-        tmp_path.write_bytes(existing_bytes + line_bytes)
-        os.replace(tmp_path, history_path)
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-    return new_rec, True
+        tmp_path = history_path.with_name(f".{history_path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+        try:
+            tmp_path.write_bytes(existing_bytes + line_bytes)
+            os.replace(tmp_path, history_path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+        return new_rec, True
 
 
 # ---------------------------------------------------------------------------
@@ -1792,7 +1844,11 @@ def resolve_snapshot(records: list[dict[str, Any]], selector: str) -> dict[str, 
     if not records:
         raise ValueError("历史账本为空，无法解析快照选择器")
 
+    if not isinstance(selector, str):
+        raise ValueError(f"无效的快照选择器类型: {type(selector).__name__}")
     sel = selector.strip()
+    if not sel or len(sel) > 128 or any(ord(ch) < 32 for ch in sel):
+        raise ValueError("快照选择器为空、超长 (>128) 或包含控制字符")
     low = sel.lower()
     if low in ("latest", "head"):
         return records[-1]

@@ -465,9 +465,15 @@ class UnifiedMemoryBus {
         }
         last_mtime_cycle_ = cycles;
         ++mtime_read_count_;
-        if (mtime_samples_.size() < 64) {
-          mtime_samples_.push_back(cycles);
+        if (mtime_head_samples_.size() < 16) {
+          mtime_head_samples_.push_back(cycles);
+        } else {
+          if (mtime_tail_samples_.size() >= 16) {
+            mtime_tail_samples_.erase(mtime_tail_samples_.begin());
+          }
+          mtime_tail_samples_.push_back(cycles);
         }
+        mtime_samples_dirty_ = true;
       }
       return true;
     }
@@ -493,13 +499,41 @@ class UnifiedMemoryBus {
                ? (last_mtime_cycle_ - first_mtime_cycle_)
                : 0ULL;
   }
-  const std::vector<uint64_t> &mtime_samples() const { return mtime_samples_; }
-  std::string format_mtime_samples(std::size_t limit = 16) const {
+  const std::vector<uint64_t> &mtime_samples() const {
+    if (mtime_samples_dirty_) {
+      mtime_merged_samples_.clear();
+      mtime_merged_samples_.reserve(mtime_head_samples_.size() + mtime_tail_samples_.size());
+      for (uint64_t v : mtime_head_samples_) {
+        mtime_merged_samples_.push_back(v);
+      }
+      for (uint64_t v : mtime_tail_samples_) {
+        if (mtime_merged_samples_.empty() || v >= mtime_merged_samples_.back()) {
+          mtime_merged_samples_.push_back(v);
+        }
+      }
+      mtime_samples_dirty_ = false;
+    }
+    return mtime_merged_samples_;
+  }
+  std::string format_mtime_samples(std::size_t limit = 32) const {
+    const auto &samples = mtime_samples();
     std::string out;
-    const std::size_t n = (mtime_samples_.size() < limit) ? mtime_samples_.size() : limit;
-    for (std::size_t i = 0; i < n; ++i) {
+    if (samples.size() <= limit) {
+      for (std::size_t i = 0; i < samples.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        out += std::to_string(samples[i]);
+      }
+      return out;
+    }
+    const std::size_t head_n = limit / 2;
+    const std::size_t tail_n = limit - head_n;
+    for (std::size_t i = 0; i < head_n; ++i) {
       if (i > 0) out.push_back(',');
-      out += std::to_string(mtime_samples_[i]);
+      out += std::to_string(samples[i]);
+    }
+    for (std::size_t i = samples.size() - tail_n; i < samples.size(); ++i) {
+      if (!out.empty()) out.push_back(',');
+      out += std::to_string(samples[i]);
     }
     return out;
   }
@@ -586,7 +620,10 @@ class UnifiedMemoryBus {
   uint64_t mtime_read_count_ = 0;
   uint64_t first_mtime_cycle_ = 0;
   uint64_t last_mtime_cycle_ = 0;
-  std::vector<uint64_t> mtime_samples_;
+  std::vector<uint64_t> mtime_head_samples_;
+  std::vector<uint64_t> mtime_tail_samples_;
+  mutable std::vector<uint64_t> mtime_merged_samples_;
+  mutable bool mtime_samples_dirty_ = false;
   bool halted_ = false;
 };
 

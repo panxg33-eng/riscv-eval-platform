@@ -556,6 +556,8 @@ def _collect_one_test(
         has_csr = ("Zicsr" in core_cfg.isa_extensions or "Zicntr" in core_cfg.isa_extensions) and core_cfg.instret_source != "none"
         if not has_csr:
             extra_list.append("-DBENCH_NO_CSR")
+        elif core_cfg.instret_source == "minstret" and "-DBENCH_CSR_MINSTRET" not in extra_list:
+            extra_list.append("-DBENCH_CSR_MINSTRET")
         if extra_list:
             env["EXTRA_CFLAGS"] = " ".join(extra_list)
         defines = doc["build"].get("defines") or {}
@@ -600,7 +602,20 @@ def _collect_one_test(
             d_len = int(chk_cfg["dump_length"])
             env["DUMP_MEM"] = f"0x{d_addr:08x}:{d_len}:{dump_path}"
 
-        scaled_cycles = max(1, int(round(doc["run"]["max_cycles"] * core_cfg.cycle_scale)))
+        mem_cfg = doc.get("memory") or {}
+        eff_latency = max(0, int(mem_cfg.get("read_latency_cycles", 1)) - 1)
+        eff_stall_seed = int(mem_cfg.get("stall_seed", 0))
+        eff_stall_max = int(mem_cfg["stall_max_cycles"]) if "stall_max_cycles" in mem_cfg else None
+        if eff_latency > 0:
+            env["MEM_LATENCY"] = str(eff_latency)
+        if eff_stall_seed > 0:
+            env["MEM_STALL_SEED"] = str(eff_stall_seed)
+        if eff_stall_max is not None:
+            env["MEM_STALL_MAX"] = str(eff_stall_max)
+        wait_scale = 1.0 + eff_latency + (
+            (eff_stall_max if eff_stall_max is not None else 3) * 0.75 if eff_stall_seed > 0 else 0.0
+        )
+        scaled_cycles = max(1, int(round(doc["run"]["max_cycles"] * core_cfg.cycle_scale * wait_scale)))
         if use_docker_sandbox:
             assert sandbox_cfg is not None
             try:
@@ -685,7 +700,8 @@ def _collect_one_test(
 
         # 严格复核仿真未周期超时且功能校验 PASS，防止死循环/错误结果污染动态画像
         sim_stdout_path = run_dir / "sim_stdout.txt"
-        if sim_stdout_path.is_file():
+        sim_out = ""
+        if not sim_stdout_path.is_symlink() and sim_stdout_path.is_file():
             sim_out = sim_stdout_path.read_text(encoding="utf-8", errors="replace")
             m_to = core_cfg.timeout_re.search(sim_out)
             if m_to:
@@ -699,13 +715,21 @@ def _collect_one_test(
                 )
 
         log_path = run_dir / core_cfg.log_file
-        st, rsn, _, _, _ = runner.parse_log_metrics(
+        st, rsn, cyc_val, _, _ = runner.parse_log_metrics(
             doc,
             log_path,
             test_dir=test_dir,
             dump_path=dump_path,
             write_actual_sig=(not is_hidden),
         )
+        if st == runner.ST_PASS and cyc_val is not None and sim_out:
+            host_tel = runner.parse_host_timer_telemetry(sim_out)
+            t_err = runner.verify_host_timer_integrity(
+                cyc_val, host_tel, cycles_source=core_cfg.cycles_source, suite=suite
+            )
+            if t_err:
+                st = runner.ST_FAIL_SIM
+                rsn = t_err
         if st != runner.ST_PASS:
             safe_rsn = (
                 runner.sanitize_hidden_reason(st, rsn)

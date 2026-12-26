@@ -406,6 +406,92 @@ static void test_pc_hist_and_retire_trait() {
   std::cout << "[ OK ] test_pc_hist_and_retire_trait\n";
 }
 
+static void test_boundary_4kb_fixed_len_and_head_tail_mtime() {
+  // 1) AMBA AXI4 A3.4.1: FIXED 突发长度 > 16 (len=16) 必须拒绝
+  {
+    auto cfg = make_tmp_cfg("badfixed");
+    UnifiedMemoryBus bus;
+    assert(bus.init(cfg));
+    Axi4SlavePort axi(bus, cfg, "m_axi", false, 0, true);
+    Axi4MasterSignals in{};
+    in.arvalid = 1;
+    in.araddr  = kRamBase;
+    in.arlen   = 16;
+    in.arsize  = 2;
+    in.arburst = kAxiBurstFixed;
+    assert(!axi.tick(in, 1));
+    assert(axi.has_error());
+  }
+
+  // 2) AMBA AXI4 A3.4.1: INCR 突发跨越 4KB 边界 (0x0010_0FFC -> 0x0010_1000) 必须拒绝
+  {
+    auto cfg = make_tmp_cfg("cross4k");
+    UnifiedMemoryBus bus;
+    assert(bus.init(cfg));
+    Axi4SlavePort axi(bus, cfg, "m_axi", false, 0, true);
+    Axi4MasterSignals in{};
+    in.arvalid = 1;
+    in.araddr  = kRamBase + 0x0FFCu;
+    in.arlen   = 1;
+    in.arsize  = 2;
+    in.arburst = kAxiBurstIncr;
+    assert(!axi.tick(in, 1));
+    assert(axi.has_error());
+  }
+
+  // 3) abort_on_error=false 时 W 先于 AW 推入多余拍后，残余 w_queue_ 自动清空不污染下一笔写事务
+  {
+    auto cfg = make_tmp_cfg("wqclear");
+    UnifiedMemoryBus bus;
+    assert(bus.init(cfg));
+    Axi4SlavePort axi(bus, cfg, "m_axi", false, 0, false);
+    uint64_t cyc = 0;
+
+    Axi4MasterSignals w1{};
+    w1.wvalid = 1; w1.wdata = 0x11111111u; w1.wstrb = 0xFu; w1.wlast = 0;
+    assert(axi.tick(w1, ++cyc));
+    w1.wdata = 0x22222222u; w1.wlast = 1;
+    assert(axi.tick(w1, ++cyc));
+
+    // AW 仅声明 1 拍 (awlen=0)，触发 WLAST mismatch 并进入 B 响应
+    Axi4MasterSignals aw1{};
+    aw1.awvalid = 1; aw1.awaddr = kRamBase + 0x300u; aw1.awlen = 0; aw1.awsize = 2; aw1.awburst = kAxiBurstIncr;
+    aw1.bready  = 1;
+    assert(axi.tick(aw1, ++cyc));
+    assert(axi.outputs().bvalid == 1 && axi.outputs().bresp == kAxiRespDecerr);
+
+    // 重置错误状态后执行下一笔合法 1 拍写，确认先前残余的 0x22222222 未泄漏覆盖新地址
+    axi.reset();
+    Axi4MasterSignals ok_wr{};
+    ok_wr.awvalid = 1; ok_wr.awaddr = kRamBase + 0x304u; ok_wr.awlen = 0; ok_wr.awsize = 2; ok_wr.awburst = kAxiBurstIncr;
+    ok_wr.wvalid  = 1; ok_wr.wdata  = 0xCAFEBABEu; ok_wr.wstrb = 0xFu; ok_wr.wlast = 1; ok_wr.bready = 1;
+    assert(axi.tick(ok_wr, ++cyc));
+    uint32_t check_w = 0;
+    assert(bus.fetch_word(kRamBase + 0x304u, check_w) && check_w == 0xCAFEBABEu);
+  }
+
+  // 4) UnifiedMemoryBus 首尾双窗口计时采样：连续读取 40 次 TIMER_MTIME，首拍与末拍均无损保留
+  {
+    auto cfg = make_tmp_cfg("mtime40");
+    UnifiedMemoryBus bus;
+    assert(bus.init(cfg));
+    uint32_t rdata = 0;
+    for (uint64_t i = 1; i <= 40; ++i) {
+      assert(bus.access_data(kTimerMtime, false, 0, 0, i * 100ULL, rdata));
+    }
+    assert(bus.mtime_read_count() == 40);
+    assert(bus.mtime_cycle_span() == 3900ULL);
+    const auto &samples = bus.mtime_samples();
+    assert(!samples.empty());
+    assert(samples.front() == 100ULL);
+    assert(samples.back() == 4000ULL);
+    const std::string fmt = bus.format_mtime_samples();
+    assert(fmt.find("100,") == 0);
+    assert(fmt.rfind(",4000") == fmt.size() - 5);
+  }
+  std::cout << "[ OK ] test_boundary_4kb_fixed_len_and_head_tail_mtime\n";
+}
+
 int main() {
   test_axi4_lite_and_mmio();
   test_incr_wrap_and_rready_backpressure();
@@ -413,6 +499,7 @@ int main() {
   test_latency_and_deterministic_stall();
   test_protocol_and_oob_checks();
   test_pc_hist_and_retire_trait();
+  test_boundary_4kb_fixed_len_and_head_tail_mtime();
   std::cout << "[PASS] All Full AXI4 Slave C++17 protocol unit tests passed!\n";
   return 0;
 }

@@ -202,6 +202,45 @@ if not rtl_sources or not has_adapter_rtl:
     print(f"[ERROR] {flist_rel} 至少需包含 1 份 adapter:<top>.sv/.v 包装源码", file=sys.stderr)
     sys.exit(1)
 
+# 源码层静态安全预扫描（同时覆盖外部上游 RTL 与仓内 adapter 包装，阻断宿主机代码注入与越界 `include）
+COMMENT_BLOCK_RE = re.compile(r"/\*.*?\*/", re.S)
+COMMENT_LINE_RE = re.compile(r"//[^\n]*")
+FORBIDDEN_RTL_SRC_PATTERNS = (
+    (re.compile(r"\$c(?:32|64)?\s*\("), "Verilator $c() 原始 C++ 代码嵌入原语"),
+    (re.compile(r"\b(?:import|export)\s+\"DPI(?:-C)?\""), "SystemVerilog DPI-C 外部函数绑定"),
+    (re.compile(r"\$system\s*\("), "Verilog $system() 宿主机命令执行系统任务"),
+    (re.compile(r"\$(?:fopen|fclose|fdump|fgets|fscanf|fread|fwrite|fdisplay|fstrobe|fmonitor)\b"), "Verilog 文件 I/O 系统任务"),
+    (re.compile(r"\$(?:readmem[bh]|writemem[bh])\b"), "Verilog $readmem/$writemem 任意文件读写任务"),
+    (re.compile(r"verilator\s+public|/\*\s*verilator\s+public"), "Verilator public 内部状态暴露指令"),
+)
+UNSAFE_INCLUDE_RE = re.compile(r"`include\s+[\"<]([^\">]+)[\">]")
+
+
+def audit_rtl_source_file(fp: Path) -> None:
+    raw = fp.read_text(encoding="utf-8", errors="replace")
+    stripped = COMMENT_LINE_RE.sub("", COMMENT_BLOCK_RE.sub(" ", raw))
+    for rx, desc in FORBIDDEN_RTL_SRC_PATTERNS:
+        m = rx.search(stripped)
+        if m:
+            raise ValueError(f"安全红线：RTL 源码 {fp.name} 包含禁止的宿主机交互原语 '{m.group(0)}' ({desc})")
+    for m_inc in UNSAFE_INCLUDE_RE.finditer(stripped):
+        inc_target = m_inc.group(1).strip()
+        if inc_target.startswith(("/", "\\")) or ".." in Path(inc_target).parts:
+            raise ValueError(f"安全红线：RTL 源码 {fp.name} 包含越界或绝对路径 `include '{inc_target}'")
+
+
+scan_files: set[Path] = {Path(s) for s in rtl_sources}
+for inc_d in incdirs:
+    for ext in ALLOWED_RTL_EXTS:
+        scan_files.update(Path(inc_d).rglob(f"*{ext}"))
+for sf in sorted(scan_files):
+    if sf.is_file():
+        try:
+            audit_rtl_source_file(sf)
+        except ValueError as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            sys.exit(1)
+
 sim_main = repo / "cores" / "common" / "axi4_template" / (
     "sim_main_dual.cpp" if bus_topology == "dual" else "sim_main_single.cpp"
 )
@@ -256,8 +295,9 @@ mkdir -p "$BUILD_DIR"
 rm -f "$BUILD_DIR/V${TOP_MODULE}"* "$BUILD_DIR/${OUT_BIN_NAME}"* "$BUILD_DIR"/*.o "$BUILD_DIR"/*.d
 
 echo "[INFO] Verilating ${CORE_NAME} via platform AXI4 TCB (topology=${BUS_TOPOLOGY}, top=${TOP_MODULE}) -> ${BUILD_DIR}/${OUT_BIN_NAME}"
+# 阶段 1：仅生成 Verilator C++ 模型源码与 Makefile（暂不执行 --build），以便对宏展开/降级后的 C++ 产物做安全审计
 verilator \
-  --cc --exe --build --trace -j 4 \
+  --cc --exe --trace \
   --Mdir "$BUILD_DIR" \
   --top-module "$TOP_MODULE" \
   -o "$OUT_BIN_NAME" \
@@ -267,6 +307,49 @@ verilator \
   "${VERILATOR_DEF_ARGS[@]}" \
   "${RTL_SRCS[@]}" \
   "$SIM_MAIN"
+
+# 阶段 2：审计降级后的 Verilator C++ 产物，彻底阻断通过宏拼接混淆绕过源码扫描的 DPI-C / $system / 文件 I/O / 原始 C++ 注入
+python3 - "$BUILD_DIR" "$TOP_MODULE" <<'PY'
+import re
+import shutil
+import sys
+from pathlib import Path
+
+bdir = Path(sys.argv[1]).resolve()
+top_mod = sys.argv[2]
+
+FORBIDDEN_CPP_PATTERNS = (
+    (re.compile(r"\bsvdpi\.h\b|__Vdpiimwrap|__Vdpiexwrap|\bVerilatedDpi\b"), "DPI-C 外部符号绑定"),
+    (re.compile(r"\bVL_SYSTEM_[A-Z0-9_]+\b"), "Verilog $system() 宿主机命令调用"),
+    (re.compile(r"\bVL_(?:FOPEN|FCLOSE|FWRITE|FDISPLAY|FGETS|FSCANF|FREAD|FDUMP)_[A-Z0-9_]*\b"), "Verilog 文件 I/O 系统调用"),
+    (re.compile(r"\bVL_(?:READMEM|WRITEMEM|VALUEPLUSARGS)_[A-Z0-9_]*\b"), "Verilog 外部文件读写或参数注入"),
+    (re.compile(r"\b(?:popen|pclose|dlopen|dlsym|fork|vfork|execve|execl|execlp|execvp|symlink|unlink|chmod)\s*\("), "危险 POSIX 宿主机系统调用"),
+    (re.compile(r"(?:\bstd::|\b::)?system\s*\("), "C/C++ system() 命令执行调用"),
+    (re.compile(r"\bstd::(?:ofstream|ifstream|fstream|filesystem)\b|\bfopen\s*\(|\bfreopen\s*\("), "未授权 C/C++ 文件流访问"),
+    (re.compile(r"Host\s+timer\s+reads:|Executed\s+cycles:"), "伪造平台主机计时审计输出"),
+)
+
+gen_files = sorted(list(bdir.glob(f"V{top_mod}*.cpp")) + list(bdir.glob(f"V{top_mod}*.h")))
+if not gen_files:
+    shutil.rmtree(bdir, ignore_errors=True)
+    print(f"[ERROR] Verilator 未在 {bdir} 生成预期模型源码 V{top_mod}*.cpp", file=sys.stderr)
+    sys.exit(1)
+
+for gf in gen_files:
+    txt = gf.read_text(encoding="utf-8", errors="replace")
+    for rx, desc in FORBIDDEN_CPP_PATTERNS:
+        m = rx.search(txt)
+        if m:
+            shutil.rmtree(bdir, ignore_errors=True)
+            print(
+                f"[ERROR] 安全红线：生成的 Verilator 模型 {gf.name} 检出禁止的宿主机交互符号 '{m.group(0)}' ({desc})，已中止编译并清理产物",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+PY
+
+# 阶段 3：C++ 降级产物审计通过，并行编译生成最终仿真器二进制
+make -C "$BUILD_DIR" -f "V${TOP_MODULE}.mk" -j 4
 
 ls -lh "$BUILD_DIR/$OUT_BIN_NAME"
 echo "[ OK ] Platform-built AXI4 Verilator simulator ready: $BUILD_DIR/$OUT_BIN_NAME"

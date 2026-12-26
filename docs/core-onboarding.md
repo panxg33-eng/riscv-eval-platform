@@ -21,17 +21,12 @@
 ```text
 cores/<core_name>/
 ├── core.yaml               # 处理器声明文件（sim.run_script 固定填 flow/run_axi4_core.sh）
-├── adapter/
-│   ├── <core>_soc.sv       # 顶层 RTL 桥接包装（对齐单口 m_axi_* 或双口 i_axi_* + d_axi_* 标准端口）
-│   └── rtl_files.f         # 纯声明式 RTL 清单（rtl:/adapter:/incdir:/define:，由平台 build_axi4_sim.sh 解析）
-└── sw/                     # 裸机启动与平台标准 MMIO 运行时（必须与平台计时/串口契约严格一致）
-    ├── crt0.S              # 复位入口 0x00100080、初始化栈与 .bss、跳转 main
-    ├── link.ld             # 统一 SRAM 起始 0x00100000，容量 1 MB
-    ├── simple_system_regs.h / simple_system_common.{h,c}
-    └── riscv_test.h
+└── adapter/
+    ├── <core>_soc.sv       # 顶层 RTL 桥接包装（对齐单口 m_axi_* 或双口 i_axi_* + d_axi_* 标准端口）
+    └── rtl_files.f         # 纯声明式 RTL 清单（rtl:/adapter:/incdir:/define:，由平台 build_axi4_sim.sh 解析）
 ```
 
-> **提交路径白名单与防作弊 TCB 约束**：参赛 PR 仅允许新增或修改所属 `cores/<core_name>/` 及 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) 中的许可证声明，严禁新增自定义 `flow/run_<core_name>.sh`、严禁在 `cores/<core_name>/adapter/` 下提交 `.sh`/`.cpp`/`.c`/`.py`/`Makefile` 等宿主机可执行代码，亦严禁修改 `platform/`、`cores/common/`、`bench/`、`scripts/`、`history/` 或 `.github/`。
+> **提交路径白名单与防作弊 TCB 约束**：裸机启动代码与标准 MMIO 运行时由平台受保护的 [`cores/common/sw/`](../cores/common/sw/) 统一提供并锁定编译；参赛 PR 仅允许新增或修改所属 `cores/<core_name>/`（仅含 `core.yaml`、可选 `README.md`、`adapter/rtl_files.f` 与 `.v/.vh/.sv/.svh` 硬件包装）及 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) 中的许可证声明，严禁提交自定义 `sw/` 目录、`flow/run_<core_name>.sh`、宿主机可执行脚本/C++ 代码，亦严禁在 RTL 中使用 `$c()`、`DPI-C`、`$system()`、`$fopen()` 等宿主机交互原语或修改 `platform/`、`cores/common/`、`bench/`、`scripts/`、`history/`、`.github/`。
 
 `cores/<core_name>/adapter/rtl_files.f` 声明式示例：
 
