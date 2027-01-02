@@ -1,0 +1,56 @@
+schema_version: 1
+name: cv32e40p_yq
+display_name: "OpenHW CV32E40P-YQ (RV32IMC, 4-stage, 无 Cache, AXI4-Lite)"
+role: standard
+description: "基于 openhwfoundation/cv32e40p (b353438f) 的 4 级有序哈佛双总线工业级 MCU 处理器（标准 RV32IMC + M-mode CSR，COREV_PULP=0、FPU=0，双口 OBI 零延迟保序桥接至平台统一双口 AXI4 底座，对齐 0xF002_0000/0xF003_0000 高位非缓存 MMIO；仅在 cv32e40p_cs_registers.sv 中将 4 处未实现 HPM 常量置零 assign 替换为逻辑等价的 always_ff 以兼容 Verilator 5.020 BLKANDNBLK，并在 adapter 中提供无锁存直通 cv32e40p_clock_gate.sv）。"
+microarch:
+  bus_protocol: axi4_lite
+  architecture: "4-stage in-order pipeline (RV32IMC, COREV_PULP=0, FPU=0, no cache, dual AXI4-Lite)"
+  language: SystemVerilog
+  params:
+    pipeline_stages: 4
+    COREV_PULP: 0
+    COREV_CLUSTER: 0
+    FPU: 0
+    ZFINX: 0
+    NUM_MHPMCOUNTERS: 1
+    busProtocol: "dual_axi4_lite"
+  cache:
+    has_cache: false
+    icache_kb: 0
+    dcache_kb: 0
+    policy: none
+    label: "无 Cache"
+source:
+  upstream: "https://github.com/Quanlucky/cv32e40p"
+  commit: "f0cf9cee0b72e6b6c4f165b918d78ad359868f85"
+  license: "Apache-2.0 WITH SHL-2.1"
+  local_env: CV32E40P_YQ_DIR
+  default_local_dir: "../_cv32e40p_yq_local"
+isa:
+  xlen: 32
+  default_march: rv32imc_zicsr
+  mabi: ilp32
+  extensions: [I, M, C, Zicsr, Zifencei, Zicntr]
+  priv_modes: [M]
+memory_map:
+  ram_base: 0x00100000
+  ram_size: 0x00100000
+  entry: 0x00100080
+  uart_out: 0xF0020000
+  halt_addr: 0xF0020008
+  timer_base: 0xF0030000
+sim:
+  backend: verilator
+  run_script: flow/run_axi4_core.sh
+  bus_topology: dual
+  top_module: cv32e40p_yq_soc
+  rtl_filelist: cores/cv32e40p_yq/adapter/rtl_files.f
+  log_file: cv32e40p_yq_sim.log
+  timeout_regex: 'Simulation timeout of \d+ cycles reached'
+  cycle_scale: 1
+metrics_support:
+  cycles_source: mmio_timer
+  instret_source: none
+provenance:
+  submission_mode: open_upstream_pinned
